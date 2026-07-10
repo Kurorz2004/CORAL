@@ -40,6 +40,26 @@ DEFAULT_PROMPTS: dict[str, str] = {
     "lint_wiki": _load_prompt("lint_wiki"),
 }
 
+# Actions that exist only to write and curate notes/skills. Under
+# ``agents.knowledge: false`` they have nothing to act on and are dropped.
+KNOWLEDGE_ACTIONS: frozenset[str] = frozenset({"consolidate", "lint_wiki"})
+
+# reflect and pivot survive the ablation, but their stock prompts instruct the
+# agent to write experiment notes, role files and focus notes. These variants
+# keep the reflection and the direction-change and drop the artifacts.
+NO_KNOWLEDGE_PROMPTS: dict[str, str] = {
+    "reflect": _load_prompt("reflect_noknowledge"),
+    "pivot": _load_prompt("pivot_noknowledge"),
+}
+
+
+def default_prompt_for(name: str, knowledge: bool = True) -> str:
+    """Return the built-in prompt for ``name``, honouring the knowledge ablation."""
+    if not knowledge and name in NO_KNOWLEDGE_PROMPTS:
+        return NO_KNOWLEDGE_PROMPTS[name]
+    return DEFAULT_PROMPTS.get(name, "")
+
+
 # Which built-in actions default to global scope
 DEFAULT_GLOBAL: dict[str, bool] = {
     "reflect": False,
@@ -148,15 +168,18 @@ def write_agent_heartbeat(
     agent_id: str,
     actions: list[dict],
     island_id: str | int | None = None,
+    protect: bool = True,
 ) -> None:
     """Write local heartbeat actions for an agent.
 
-    Protected local actions (reflect) are re-added if missing.
+    Protected local actions (reflect) are re-added if missing, unless
+    ``protect=False`` — which is how a deliberately empty ``agents.heartbeat``
+    list stays empty instead of silently regrowing ``reflect``.
     """
     coral_dir = Path(coral_dir)
     _require_write_scope(coral_dir, island_id)
     present = {a["name"] for a in actions}
-    for name in PROTECTED_LOCAL:
+    for name in PROTECTED_LOCAL if protect else ():
         if name not in present:
             actions.append(
                 {
@@ -211,15 +234,18 @@ def write_global_heartbeat(
     coral_dir: Path,
     actions: list[dict],
     island_id: str | int | None = None,
+    protect: bool = True,
 ) -> None:
     """Write global heartbeat actions.
 
-    Protected global actions (consolidate) are re-added if missing.
+    Protected global actions (consolidate) are re-added if missing, unless
+    ``protect=False`` — used when heartbeats are disabled outright, or when
+    ``agents.knowledge`` is false and ``consolidate`` has no notes to curate.
     """
     coral_dir = Path(coral_dir)
     _require_write_scope(coral_dir, island_id)
     present = {a["name"] for a in actions}
-    for name in PROTECTED_GLOBAL:
+    for name in PROTECTED_GLOBAL if protect else ():
         if name not in present:
             actions.append(
                 {
@@ -234,43 +260,40 @@ def write_global_heartbeat(
 # --- Defaults from config ---
 
 
-def default_local_actions(config) -> list[dict]:
-    """Extract local actions from config's heartbeat list."""
+def _actions_from_config(config, *, want_global: bool) -> list[dict]:
+    """Extract the local or global actions from config's heartbeat list.
+
+    Under ``agents.knowledge: false`` the note-curating actions are dropped and
+    the survivors fall back to their note-free prompts.
+    """
+    knowledge = getattr(config.agents, "knowledge", True)
     actions = []
     for action_cfg in config.agents.heartbeat:
+        if not knowledge and action_cfg.name in KNOWLEDGE_ACTIONS:
+            continue
         is_global = action_cfg.is_global or DEFAULT_GLOBAL.get(action_cfg.name, False)
-        if not is_global:
-            trigger = getattr(action_cfg, "trigger", None) or DEFAULT_TRIGGER.get(
-                action_cfg.name, "interval"
-            )
-            actions.append(
-                {
-                    "name": action_cfg.name,
-                    "every": action_cfg.every,
-                    "prompt": action_cfg.prompt or DEFAULT_PROMPTS.get(action_cfg.name, ""),
-                    "trigger": trigger,
-                    "options": dict(getattr(action_cfg, "options", {}) or {}),
-                }
-            )
+        if is_global != want_global:
+            continue
+        trigger = getattr(action_cfg, "trigger", None) or DEFAULT_TRIGGER.get(
+            action_cfg.name, "interval"
+        )
+        actions.append(
+            {
+                "name": action_cfg.name,
+                "every": action_cfg.every,
+                "prompt": action_cfg.prompt or default_prompt_for(action_cfg.name, knowledge),
+                "trigger": trigger,
+                "options": dict(getattr(action_cfg, "options", {}) or {}),
+            }
+        )
     return actions
+
+
+def default_local_actions(config) -> list[dict]:
+    """Extract local actions from config's heartbeat list."""
+    return _actions_from_config(config, want_global=False)
 
 
 def default_global_actions(config) -> list[dict]:
     """Extract global actions from config's heartbeat list."""
-    actions = []
-    for action_cfg in config.agents.heartbeat:
-        is_global = action_cfg.is_global or DEFAULT_GLOBAL.get(action_cfg.name, False)
-        if is_global:
-            trigger = getattr(action_cfg, "trigger", None) or DEFAULT_TRIGGER.get(
-                action_cfg.name, "interval"
-            )
-            actions.append(
-                {
-                    "name": action_cfg.name,
-                    "every": action_cfg.every,
-                    "prompt": action_cfg.prompt or DEFAULT_PROMPTS.get(action_cfg.name, ""),
-                    "trigger": trigger,
-                    "options": dict(getattr(action_cfg, "options", {}) or {}),
-                }
-            )
-    return actions
+    return _actions_from_config(config, want_global=True)

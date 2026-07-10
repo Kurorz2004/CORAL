@@ -8,6 +8,28 @@ from coral.config import CoralConfig
 
 _TEMPLATE_PATH = Path(__file__).parent / "coral.md.template"
 _SINGLE_TEMPLATE_PATH = Path(__file__).parent / "coral_single.md.template"
+_KNOWLEDGE_DIR = Path(__file__).parent / "knowledge"
+
+_ON_MARKER = "<!-- ON -->\n"
+_OFF_MARKER = "\n<!-- OFF -->\n"
+
+
+def _knowledge_blocks(enabled: bool) -> dict[str, str]:
+    """Load the ON or OFF variant of every knowledge-channel template block.
+
+    Each file in ``template/knowledge/`` holds both variants of one region of
+    ``coral.md.template``, separated by the ON/OFF markers. The ON text is the
+    verbatim text that lived inline in the template before ``agents.knowledge``
+    existed, so ``enabled=True`` reproduces upstream CORAL.md byte-for-byte.
+    """
+    blocks: dict[str, str] = {}
+    for path in _KNOWLEDGE_DIR.glob("*.md"):
+        raw = path.read_text()
+        if not raw.startswith(_ON_MARKER) or _OFF_MARKER not in raw:
+            raise ValueError(f"Malformed knowledge block: {path}")
+        on, off = raw[len(_ON_MARKER) :].split(_OFF_MARKER, 1)
+        blocks[path.stem] = on if enabled else off.rstrip("\n")
+    return blocks
 
 
 def generate_coral_md(
@@ -28,6 +50,12 @@ def generate_coral_md(
     """
     template_path = _SINGLE_TEMPLATE_PATH if single_agent else _TEMPLATE_PATH
     template = template_path.read_text()
+
+    # Splice the knowledge blocks in *before* .format(), so the block text's own
+    # {agent_id} / {shared_dir} placeholders are resolved by the same pass.
+    if not single_agent:
+        for name, text in _knowledge_blocks(config.agents.knowledge).items():
+            template = template.replace("{" + name + "}", text)
 
     # Build optional sections
     tips_section = ""

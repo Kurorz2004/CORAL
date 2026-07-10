@@ -248,6 +248,15 @@ class AgentConfig:
     )
     skills: list[str] = field(default_factory=list)  # skill dirs copied to .coral/public/skills/
     research: bool = True  # enable web search / literature review step in workflow
+    # Knowledge accumulation: the durable notes / skills / roles channel.
+    # False ablates it — no notes/, skills/, agents/ or roles/ directories are
+    # created, no bundled skills or subagents are seeded, CORAL.md's knowledge
+    # sections are replaced with knowledge-free text, and the note-writing
+    # heartbeat actions (consolidate, lint_wiki) are dropped while reflect and
+    # pivot fall back to note-free prompts. Attempts, the leaderboard, eval
+    # messages and `coral show --diff` are untouched: agents still see each
+    # other's code and scores. True reproduces upstream behaviour exactly.
+    knowledge: bool = True
     stagger_seconds: int = 0  # delay between spawning each agent (rate-limit backpressure)
 
     # Reliability: crash-burst circuit breaker.

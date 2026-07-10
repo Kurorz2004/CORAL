@@ -58,6 +58,12 @@ _PER_ISLAND_SUBDIRS = (
     "roles",
 )
 
+# The subdirectories that constitute the knowledge channel. Not created when
+# ``agents.knowledge`` is false. Nothing stops an agent from mkdir-ing one
+# anyway, so treat their absence at the end of a run as evidence, not as an
+# enforced invariant.
+_KNOWLEDGE_SUBDIRS = frozenset({"skills", "agents", "notes", "roles"})
+
 
 def _island_id_from_root(coral_dir: Path, island_root: Path) -> str | None:
     """Return the island_id implied by island_root, or None for single-island."""
@@ -75,15 +81,30 @@ def _build_island_subtree(
     island_root: Path,
     effective_config_dir: Path,
     user_skill_paths: list[str],
+    knowledge: bool = True,
 ) -> None:
     """Create the per-island state directory tree and seed bundled assets.
 
     Used once for ``public/`` in single-island mode, and once per
     ``islands/<id>/`` in multi-island mode. Seeds bundled skills + bundled
     subagent templates + initializes the checkpoint git repo for this island.
+
+    With ``knowledge=False`` the notes/skills/agents/roles subtree is neither
+    created nor seeded (see ``agents.knowledge``).
     """
-    for sub in _PER_ISLAND_SUBDIRS:
+    subdirs = _PER_ISLAND_SUBDIRS
+    if not knowledge:
+        subdirs = tuple(s for s in subdirs if s not in _KNOWLEDGE_SUBDIRS)
+    for sub in subdirs:
         (island_root / sub).mkdir(parents=True, exist_ok=True)
+
+    if not knowledge:
+        logger.info("agents.knowledge=false — skipping notes/skills/agents/roles seeding")
+        init_checkpoint_repo(
+            str(coral_dir),
+            island_id=_island_id_from_root(coral_dir, island_root),
+        )
+        return
 
     # Seed bundled skills from coral/template/skills/
     if _SEED_SKILLS_DIR.is_dir():
@@ -249,6 +270,7 @@ def create_project(config: CoralConfig, config_dir: Path | None = None) -> Proje
             coral_dir / "public",
             effective_config_dir,
             list(config.agents.skills),
+            knowledge=config.agents.knowledge,
         )
     else:
         # Lazy import: coral.agent's package __init__ pulls in the heavy
@@ -265,6 +287,7 @@ def create_project(config: CoralConfig, config_dir: Path | None = None) -> Proje
                 island_root,
                 effective_config_dir,
                 list(config.agents.skills),
+                knowledge=config.agents.knowledge,
             )
 
     # Save config

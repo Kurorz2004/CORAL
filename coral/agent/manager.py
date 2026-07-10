@@ -233,6 +233,11 @@ class AgentManager:
         # In multi-island mode, every island gets its own _global.json so
         # cadence reads the per-island eval_count for "global" actions like
         # consolidate.
+        # `protect` re-adds `consolidate` when it is missing. That is right for a
+        # user who trimmed the list, but wrong for the two ways it can be missing
+        # by design: heartbeats disabled outright, or knowledge ablated (nothing
+        # to consolidate). Without this the two ablations silently regrow it.
+        protect_global = bool(self.config.agents.heartbeat) and self.config.agents.knowledge
         if self.config.islands.count > 1:
             for island_id in {s.island_id for s in self.specs if s.island_id is not None}:
                 if not read_global_heartbeat(self.paths.coral_dir, island_id=island_id):
@@ -240,11 +245,16 @@ class AgentManager:
                         self.paths.coral_dir,
                         default_global_actions(self.config),
                         island_id=island_id,
+                        protect=protect_global,
                     )
                     logger.info(f"Seeded global heartbeat config for island {island_id}")
         else:
             if not read_global_heartbeat(self.paths.coral_dir):
-                write_global_heartbeat(self.paths.coral_dir, default_global_actions(self.config))
+                write_global_heartbeat(
+                    self.paths.coral_dir,
+                    default_global_actions(self.config),
+                    protect=protect_global,
+                )
                 logger.info("Seeded global heartbeat config")
 
         # 3. Warm-start research phase (optional)
@@ -650,6 +660,7 @@ class AgentManager:
                 agent_id,
                 default_local_actions(self.config),
                 island_id=island_id,
+                protect=bool(self.config.agents.heartbeat),
             )
             logger.info(f"  Seeded heartbeat config for {agent_id}")
 
@@ -662,14 +673,17 @@ class AgentManager:
         # the bundled blank template is rendered. In multi-island runs the
         # file lands under islands/<id>/roles/ so the worktree symlink
         # installed by setup_shared_state resolves to a real file.
-        role_file = (runtime_options or {}).get("role_file")
-        seed_agent_role(
-            self.paths.coral_dir,
-            agent_id,
-            source=role_file,
-            base_dir=self._mounts_base_dir() if role_file else None,
-            island_id=island_id,
-        )
+        # Role files are part of the knowledge channel: durable shared markdown
+        # that every agent reads. Ablated together with notes and skills.
+        if self.config.agents.knowledge:
+            role_file = (runtime_options or {}).get("role_file")
+            seed_agent_role(
+                self.paths.coral_dir,
+                agent_id,
+                source=role_file,
+                base_dir=self._mounts_base_dir() if role_file else None,
+                island_id=island_id,
+            )
 
         # Generate instruction file (CLAUDE.md, AGENTS.md, etc.)
         instruction_file = runtime.instruction_filename
