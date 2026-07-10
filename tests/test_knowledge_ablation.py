@@ -10,7 +10,9 @@ from __future__ import annotations
 import subprocess
 
 import pytest
+import yaml
 
+from coral.agent.heartbeat import HeartbeatAction, HeartbeatRunner
 from coral.config import AgentConfig, CoralConfig, GraderConfig, HeartbeatActionConfig, TaskConfig
 from coral.hub.heartbeat import (
     default_global_actions,
@@ -160,6 +162,73 @@ def test_condition_b_config_yields_no_actions():
     cfg = _config(knowledge=True, heartbeat=[])
     assert default_local_actions(cfg) == []
     assert default_global_actions(cfg) == []
+
+
+def _from_yaml(tmp_path, agents: dict) -> CoralConfig:
+    p = tmp_path / "task.yaml"
+    p.write_text(
+        yaml.safe_dump(
+            {
+                "task": {"name": "T", "description": "d"},
+                "grader": {"entrypoint": "x:Y", "direction": "maximize"},
+                "workspace": {"repo_path": "./seed"},
+                "agents": agents,
+            }
+        )
+    )
+    return CoralConfig.from_yaml(p)
+
+
+def test_yaml_empty_heartbeat_list_is_not_backfilled(tmp_path):
+    """Regression: the *second* regrowth path, in `_preprocess`.
+
+    `write_*_heartbeat`'s PROTECTED re-add is not the only way an empty
+    heartbeat list came back to life. `_preprocess` back-fills every default
+    the user did not name — and an empty list names nothing, so `heartbeat: []`
+    in task.yaml regrew all four actions at their default intervals, i.e. was
+    byte-identical to not setting it at all. A *partial* list must still be
+    back-filled; only an explicitly empty one is taken at its word.
+    """
+    empty = _from_yaml(tmp_path, {"count": 2, "heartbeat": []})
+    assert list(empty.agents.heartbeat) == []
+
+    partial = _from_yaml(tmp_path, {"count": 2, "heartbeat": [{"name": "reflect", "every": 3}]})
+    named = {a.name: a.every for a in partial.agents.heartbeat}
+    assert named == {"reflect": 3, "consolidate": 10, "pivot": 5, "lint_wiki": 10}
+
+
+def test_unreachable_every_disables_heartbeats_without_any_code_change(tmp_path):
+    """Condition B is *also* reachable on pristine CORAL, with no source edit.
+
+    Naming all four actions defeats `_preprocess` back-fill and the PROTECTED
+    re-add (both key off absence), and an unreachable `every` means neither the
+    interval check (`count % every == 0`) nor the plateau check
+    (`streak >= every`) can ever fire. Recorded so the Task 3 write-up can state
+    that the `protect` fix was a *defect fix*, not a prerequisite for the arm.
+    """
+    big = 1_000_000
+    cfg = _from_yaml(
+        tmp_path,
+        {
+            "count": 2,
+            "heartbeat": [
+                {"name": "reflect", "every": big},
+                {"name": "consolidate", "every": big, "global": True},
+                {"name": "pivot", "every": big, "trigger": "plateau"},
+                {"name": "lint_wiki", "every": big, "global": True},
+            ],
+        },
+    )
+    actions = [
+        HeartbeatAction(name=a["name"], every=a["every"], prompt="", trigger=a["trigger"])
+        for a in default_local_actions(cfg) + default_global_actions(cfg)
+    ]
+    assert len(actions) == 4
+    runner = HeartbeatRunner(actions)
+    scores: list[float] = []
+    for i in range(1, 13):
+        scores.append(0.70)  # flat: maximises the plateau streak
+        assert runner.check(local_eval_count=i, global_eval_count=2 * i, score_history=scores) == []
 
 
 def test_condition_a_keeps_pivot_plateau_trigger():

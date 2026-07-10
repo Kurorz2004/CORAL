@@ -671,17 +671,22 @@ def _preprocess(data: dict[str, Any]) -> dict[str, Any]:
     old_heartbeat = agents_data.pop("heartbeat_every", None)
 
     if heartbeat_raw is not None:
-        specified = {h["name"] for h in heartbeat_raw}
-        for dflt in AgentConfig().heartbeat:
-            if dflt.name not in specified:
-                heartbeat_raw.append(
-                    {
-                        "name": dflt.name,
-                        "every": dflt.every,
-                        "global": dflt.is_global,
-                        "trigger": dflt.trigger,
-                    }
-                )
+        # A *partial* list means "override these, keep the rest", so the
+        # unspecified defaults are back-filled. An *empty* list means "no
+        # heartbeat actions" — back-filling it regrew all four defaults and
+        # made `heartbeat: []` silently identical to the default config.
+        if heartbeat_raw:
+            specified = {h["name"] for h in heartbeat_raw}
+            for dflt in AgentConfig().heartbeat:
+                if dflt.name not in specified:
+                    heartbeat_raw.append(
+                        {
+                            "name": dflt.name,
+                            "every": dflt.every,
+                            "global": dflt.is_global,
+                            "trigger": dflt.trigger,
+                        }
+                    )
         agents_data["heartbeat"] = [
             {
                 "name": h["name"],
