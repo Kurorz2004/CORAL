@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from coral.config import KNOWLEDGE_SUBDIRS
 from coral.workspace.repo import (
     _clean_env,
     run_setup_commands,
@@ -168,6 +169,7 @@ def setup_shared_state(
     coral_dir: Path,
     shared_dir_name: str = ".claude",
     island_id: str | int | None = None,
+    knowledge: bool = True,
 ) -> None:
     """Create a shared state directory in the worktree with symlinks into the island root.
 
@@ -180,11 +182,17 @@ def setup_shared_state(
     in the worktree so ``coral eval`` and other CLI commands can determine which
     island this agent belongs to without rescanning configuration.
 
+    With ``knowledge=False`` the knowledge subdirs are skipped. Without this the
+    links are still created and *dangle*, so the agent's ``.claude/`` advertises
+    a notes/ and skills/ directory that the ablation deleted — the same reason
+    the grader link below is guarded on existence.
+
     Args:
         worktree_path: Path to the agent's git worktree
         coral_dir: Path to the shared .coral directory
         shared_dir_name: Name of the shared dir in the worktree (e.g. ".claude")
         island_id: The agent's island id (str/int), or None for single-island mode.
+        knowledge: False to omit the knowledge channel (see ``agents.knowledge``).
     """
     from coral.hub._island import island_root
 
@@ -197,7 +205,11 @@ def setup_shared_state(
 
     shared_dir.mkdir(exist_ok=True)
 
-    for item in _SHARED_STATE_ITEMS:
+    items = _SHARED_STATE_ITEMS
+    if not knowledge:
+        items = tuple(i for i in items if i not in KNOWLEDGE_SUBDIRS)
+
+    for item in items:
         src = state_root / item
         dst = shared_dir / item
         # If a previous (buggy) run wrote into a real local dir at this path

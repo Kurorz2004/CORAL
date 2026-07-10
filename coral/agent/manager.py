@@ -587,6 +587,7 @@ class AgentManager:
             self.paths.coral_dir,
             shared_dir_name,
             island_id=island_id,
+            knowledge=self.config.agents.knowledge,
         )
 
         # Register agent with gateway if active (before settings so we have the key)
@@ -1698,6 +1699,21 @@ class AgentManager:
         ]
         if feedback:
             lines.append(f"Feedback: {feedback}")
+        # This prompt is injected on every agent restart, so it is a second,
+        # easily-missed channel into the agent — it must respect the ablation
+        # exactly as CORAL.md does.
+        knowledge = self.config.agents.knowledge
+        gather = (
+            "- **Gather new information.** Read parts of the codebase, docs, or "
+            "data you haven't touched. Profile or instrument what you've been "
+            "guessing at. Search the web for related work. Check what other "
+            "agents have tried via "
+            + (
+                "`coral log -n 10`, `coral notes`, and `coral skills`."
+                if knowledge
+                else "`coral log -n 10` and `coral show <hash> --diff`."
+            )
+        )
         lines.extend(
             [
                 "",
@@ -1706,26 +1722,30 @@ class AgentManager:
                 "the task is intractable / saturated / done. Even when no immediate "
                 "path forward is visible, there is always productive work to do:",
                 "",
-                "- **Gather new information.** Read parts of the codebase, docs, or "
-                "data you haven't touched. Profile or instrument what you've been "
-                "guessing at. Search the web for related work. Check what other "
-                "agents have tried via `coral log -n 10`, `coral notes`, and "
-                "`coral skills`.",
+                gather,
                 "- **Run trial experiments.** Probe assumptions you've been treating "
                 "as facts. Ablate components you've been treating as load-bearing. "
                 "Where the grader supports it, sweep variants cheaply with "
                 "`coral eval --tune` before committing a real eval.",
+            ]
+        )
+        if knowledge:
+            lines.append(
                 "- **Organize existing knowledge.** Consolidate scattered notes, "
                 "distill reusable skills, write down what you've ruled out and *why* "
                 "so the next iteration starts informed instead of repeating dead "
-                "ends.",
-            ]
-        )
+                "ends."
+            )
         if self.config.agents.count > 1:
             lines.append(
                 "- **Find a complementary role on the team.** Reflect on what you've "
                 "contributed so far and on what your teammates are working on "
-                "(`coral log -n 10 --recent`, `coral notes --recent`). Pick a niche "
+                + (
+                    "(`coral log -n 10 --recent`, `coral notes --recent`)."
+                    if knowledge
+                    else "(`coral log -n 10 --recent` and their eval messages)."
+                )
+                + " Pick a niche "
                 "that complements rather than duplicates them — investigate a "
                 "sub-problem nobody is owning, build a shared tool they're missing, "
                 "or pursue a direction they haven't explored."

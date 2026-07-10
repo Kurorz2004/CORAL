@@ -9,6 +9,12 @@ from typing import Any
 import yaml
 from omegaconf import MISSING, OmegaConf
 
+# The shared-state subdirectories that make up CORAL's durable knowledge
+# channel. Neither created, seeded, nor symlinked into an agent's worktree when
+# ``agents.knowledge`` is false. Lives here so ``workspace.project`` (which
+# creates them) and ``workspace.worktree`` (which links them) cannot drift.
+KNOWLEDGE_SUBDIRS: frozenset[str] = frozenset({"notes", "skills", "roles", "agents"})
+
 
 @dataclass
 class TaskConfig:
@@ -257,6 +263,8 @@ class AgentConfig:
     # messages and `coral show --diff` are untouched: agents still see each
     # other's code and scores. True reproduces upstream behaviour exactly.
     knowledge: bool = True
+    # NOTE: the shared-state subdirectories that constitute the knowledge
+    # channel live in KNOWLEDGE_SUBDIRS (module level, below the dataclasses).
     stagger_seconds: int = 0  # delay between spawning each agent (rate-limit backpressure)
 
     # Reliability: crash-burst circuit breaker.

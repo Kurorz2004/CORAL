@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from coral.config import CoralConfig
+from coral.config import KNOWLEDGE_SUBDIRS, CoralConfig
 from coral.hub._island import island_root
 from coral.hub.checkpoint import init_checkpoint_repo
 from coral.workspace.repo import (
@@ -58,11 +58,10 @@ _PER_ISLAND_SUBDIRS = (
     "roles",
 )
 
-# The subdirectories that constitute the knowledge channel. Not created when
-# ``agents.knowledge`` is false. Nothing stops an agent from mkdir-ing one
-# anyway, so treat their absence at the end of a run as evidence, not as an
-# enforced invariant.
-_KNOWLEDGE_SUBDIRS = frozenset({"skills", "agents", "notes", "roles"})
+# Not created when ``agents.knowledge`` is false. Nothing stops an agent from
+# mkdir-ing one anyway, so treat their absence at the end of a run as evidence,
+# not as an enforced invariant.
+_KNOWLEDGE_SUBDIRS = KNOWLEDGE_SUBDIRS
 
 
 def _island_id_from_root(coral_dir: Path, island_root: Path) -> str | None:
