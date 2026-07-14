@@ -17,9 +17,15 @@ from coral.hub.notes import _parse_frontmatter, format_notes_list, list_notes, u
 from coral.hub.publication import (
     Group,
     Verdict,
+    generate_notes_view,
+    generate_skills_view,
     group_notes,
+    harvest_drafts,
+    harvest_skills,
+    load_manifest,
     rank_groups,
     render_index,
+    stamp_verdicts,
     verify_note,
 )
 from coral.types import Attempt
@@ -875,3 +881,444 @@ def test_render_index_missing_member_file_does_not_crash(tmp_path):
     # Missing member degrades to its filename stem instead of crashing.
     assert "missing" in text
     assert "(missing.md)" in text
+
+
+# --------------------------------------------------------------------------- #
+# Task 6 — harvest_drafts() / stamp_verdicts() / generate_notes_view()        #
+# --------------------------------------------------------------------------- #
+
+
+def _shared_and_view(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Set up a (public_root, shared_notes_dir, view_dir) triple that mirrors
+    the real layout, but with view_dir deliberately NOT nested under
+    public_root — the harvest/serve functions must never assume that."""
+    public_root = tmp_path / "public"
+    shared_notes_dir = public_root / "notes"
+    shared_notes_dir.mkdir(parents=True)
+    view_dir = tmp_path / "agent-view" / "notes"
+    view_dir.mkdir(parents=True)
+    return public_root, shared_notes_dir, view_dir
+
+
+def test_harvest_new_agent_note_lands_in_shared_and_survives_regeneration(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    draft = view_dir / "agent-note.md"
+    draft.write_text("---\ncreator: agent-1\n---\n\n# Agent Note\nFresh finding.\n")
+
+    manifest = load_manifest(public_root, "agent-1")
+    assert manifest == {}
+
+    harvested = harvest_drafts(view_dir, shared_notes_dir, manifest)
+
+    assert harvested == ["agent-note.md"]
+    shared_copy = shared_notes_dir / "agent-note.md"
+    assert shared_copy.read_text() == draft.read_text()
+
+    groups = group_notes([_note_and_meta(shared_copy)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    assert (view_dir / "agent-note.md").read_text() == draft.read_text()
+
+
+def test_harvest_modified_note_is_harvested_not_clobbered(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    shared = shared_notes_dir / "a.md"
+    shared.write_text("---\ncreator: agent-1\n---\n\n# Title\nOriginal body.\n")
+
+    groups = group_notes([_note_and_meta(shared)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    manifest = load_manifest(public_root, "agent-1")
+    assert "a.md" in manifest
+
+    view_copy = view_dir / "a.md"
+    view_copy.write_text("---\ncreator: agent-1\n---\n\n# Title\nAgent edited body.\n")
+
+    harvested = harvest_drafts(view_dir, shared_notes_dir, manifest)
+
+    assert harvested == ["a.md"]
+    assert "Agent edited body." in shared.read_text()
+    assert "Original body." not in shared.read_text()
+
+
+def test_generate_notes_view_leaves_no_tmp_debris(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    shared = shared_notes_dir / "a.md"
+    shared.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody.\n")
+
+    groups = group_notes([_note_and_meta(shared)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    assert list(view_dir.rglob("*.tmp")) == []
+    assert list((public_root / ".publication").rglob("*.tmp")) == []
+
+
+def test_generate_notes_view_second_pass_with_no_changes_writes_nothing(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    shared = shared_notes_dir / "a.md"
+    shared.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody.\n")
+
+    groups = group_notes([_note_and_meta(shared)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    note_mtime = (view_dir / "a.md").stat().st_mtime_ns
+    index_mtime = (view_dir / "index.md").stat().st_mtime_ns
+    manifest_path = public_root / ".publication" / "agent-1.json"
+    manifest_mtime = manifest_path.stat().st_mtime_ns
+    manifest_before = manifest_path.read_text()
+
+    groups2 = group_notes([_note_and_meta(shared)], {})
+    ranked2 = rank_groups(groups2, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked2)
+
+    assert (view_dir / "a.md").stat().st_mtime_ns == note_mtime
+    assert (view_dir / "index.md").stat().st_mtime_ns == index_mtime
+    assert manifest_path.stat().st_mtime_ns == manifest_mtime
+    assert manifest_path.read_text() == manifest_before
+
+
+def test_index_md_edits_not_harvested_and_get_overwritten(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    shared = shared_notes_dir / "a.md"
+    shared.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody.\n")
+
+    groups = group_notes([_note_and_meta(shared)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    (view_dir / "index.md").write_text("# hacked index\n")
+
+    manifest = load_manifest(public_root, "agent-1")
+    harvested = harvest_drafts(view_dir, shared_notes_dir, manifest)
+
+    assert "index.md" not in harvested
+    assert not (shared_notes_dir / "index.md").exists()
+
+    groups2 = group_notes([_note_and_meta(shared)], {})
+    ranked2 = rank_groups(groups2, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked2)
+
+    regenerated = (view_dir / "index.md").read_text()
+    assert "hacked index" not in regenerated
+    assert "GENERATED" in regenerated
+
+
+def test_see_also_stub_present_in_view_but_stripped_on_harvest(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    rep = shared_notes_dir / "rep.md"
+    rep.write_text(
+        "---\ncreator: agent-1\ncreated: 2026-03-12T00:00:00-00:00\ntags: [x, y]\n---\n\n"
+        "# Representative\nBody.\n"
+    )
+    member = shared_notes_dir / "member.md"
+    member.write_text(
+        "---\ncreator: agent-1\ncreated: 2026-03-10T00:00:00-00:00\ntags: [x, y]\n---\n\n"
+        "# Member\nBody.\n"
+    )
+
+    notes = [_note_and_meta(rep), _note_and_meta(member)]
+    verdicts = {
+        rep: Verdict(verified=True, confidence="high", reason="ok"),
+        member: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+    groups = group_notes(notes, verdicts)
+    ranked = rank_groups(groups, verdicts)
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", verdicts, ranked)
+
+    view_rep = view_dir / "rep.md"
+    view_text = view_rep.read_text()
+    assert "<!-- coral:see-also -->" in view_text
+    assert "member.md" in view_text
+
+    # Agent edits the representative's view copy (below the stub) -> forces a harvest.
+    view_rep.write_text(view_text.replace("Body.", "Body. Extra agent text."))
+
+    manifest = load_manifest(public_root, "agent-1")
+    harvested = harvest_drafts(view_dir, shared_notes_dir, manifest)
+
+    assert "rep.md" in harvested
+    shared_text = rep.read_text()
+    assert "<!-- coral:see-also -->" not in shared_text
+    assert "/coral:see-also" not in shared_text
+    assert "Extra agent text." in shared_text
+
+
+def test_prune_deleted_shared_note_removed_from_view_only_if_unedited(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    a = shared_notes_dir / "a.md"
+    a.write_text("---\ncreator: agent-1\n---\n\n# A\nBody.\n")
+    b = shared_notes_dir / "b.md"
+    b.write_text("---\ncreator: agent-1\n---\n\n# B\nBody.\n")
+
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+    groups = group_notes(notes, verdicts)
+    ranked = rank_groups(groups, verdicts)
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", verdicts, ranked)
+
+    assert (view_dir / "a.md").exists()
+    assert (view_dir / "b.md").exists()
+
+    # Agent edits the view copy of b.md (never harvested) -> its hash no
+    # longer matches the manifest entry recorded for it.
+    (view_dir / "b.md").write_text("agent edit, not yet harvested\n")
+
+    a.unlink()
+    b.unlink()
+
+    groups2 = group_notes([], {})
+    ranked2 = rank_groups(groups2, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked2)
+
+    assert not (view_dir / "a.md").exists()  # unedited since written -> pruned
+    assert (view_dir / "b.md").exists()  # edited since written -> left alone
+
+
+def test_stamp_verdicts_skips_unchanged_and_preserves_checked_at(tmp_path):
+    public_root, shared_notes_dir, _view_dir = _shared_and_view(tmp_path)
+    note = shared_notes_dir / "a.md"
+    note.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody.\n")
+
+    verdict = Verdict(verified=True, confidence="high", reason="evidence matches attempt")
+    changed = stamp_verdicts(shared_notes_dir, {note: verdict})
+    assert changed == [note]
+
+    meta_first, _ = _parse_frontmatter(note.read_text())
+    first_checked_at = meta_first["coral_checked_at"]
+    assert meta_first["coral_verified"] is True
+
+    # Re-stamp with the identical verdict at a different "now" -> no-op;
+    # coral_checked_at must not drift forward.
+    changed2 = stamp_verdicts(
+        shared_notes_dir, {note: verdict}, now=datetime(2030, 1, 1, tzinfo=UTC)
+    )
+    assert changed2 == []
+    meta_second, _ = _parse_frontmatter(note.read_text())
+    assert meta_second["coral_checked_at"] == first_checked_at
+
+
+# --------------------------------------------------------------------------- #
+# Task 7 — skills mirror                                                      #
+# --------------------------------------------------------------------------- #
+
+
+def _shared_and_view_skills(tmp_path: Path) -> tuple[Path, Path, Path]:
+    public_root = tmp_path / "public"
+    shared_skills_dir = public_root / "skills"
+    shared_skills_dir.mkdir(parents=True)
+    view_skills_dir = tmp_path / "agent-view" / "skills"
+    view_skills_dir.mkdir(parents=True)
+    return public_root, shared_skills_dir, view_skills_dir
+
+
+def test_skills_shared_dir_mirrored_into_view(tmp_path):
+    public_root, shared_skills_dir, view_skills_dir = _shared_and_view_skills(tmp_path)
+    skill_dir = shared_skills_dir / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("# My Skill\n")
+
+    harvested = generate_skills_view(view_skills_dir, shared_skills_dir, public_root, "agent-1")
+
+    assert harvested == []
+    assert (view_skills_dir / "my-skill" / "SKILL.md").read_text() == "# My Skill\n"
+
+
+def test_skills_agent_written_file_harvested_into_shared_and_preserved(tmp_path):
+    public_root, shared_skills_dir, view_skills_dir = _shared_and_view_skills(tmp_path)
+    skill_dir = shared_skills_dir / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("# My Skill\n")
+    generate_skills_view(view_skills_dir, shared_skills_dir, public_root, "agent-1")
+
+    new_skill_dir = view_skills_dir / "new-skill"
+    new_skill_dir.mkdir()
+    (new_skill_dir / "SKILL.md").write_text("# New Skill\n")
+    (new_skill_dir / "helper.py").write_bytes(b"def run():\n    pass\n")
+
+    harvested = generate_skills_view(view_skills_dir, shared_skills_dir, public_root, "agent-1")
+
+    assert set(harvested) == {"new-skill/SKILL.md", "new-skill/helper.py"}
+    assert (shared_skills_dir / "new-skill" / "SKILL.md").read_text() == "# New Skill\n"
+    assert (shared_skills_dir / "new-skill" / "helper.py").read_bytes() == b"def run():\n    pass\n"
+    # Still present in the view: mirrored back in the same pass.
+    assert (view_skills_dir / "new-skill" / "helper.py").exists()
+
+
+def test_harvest_skills_directly_returns_only_actually_written_paths(tmp_path):
+    public_root, shared_skills_dir, view_skills_dir = _shared_and_view_skills(tmp_path)
+    (view_skills_dir / "s1").mkdir()
+    (view_skills_dir / "s1" / "SKILL.md").write_text("# S1\n")
+
+    manifest = load_manifest(public_root, "agent-1", kind="skills")
+    harvested = harvest_skills(view_skills_dir, shared_skills_dir, manifest)
+
+    assert harvested == ["s1/SKILL.md"]
+    assert (shared_skills_dir / "s1" / "SKILL.md").read_text() == "# S1\n"
+
+
+# --------------------------------------------------------------------------- #
+# Task 6/7 — first-run migration (view dir starts as a copy of shared)        #
+# --------------------------------------------------------------------------- #
+
+
+def test_first_run_migration_harvests_nothing_and_regenerates_cleanly(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    shared = shared_notes_dir / "a.md"
+    shared_text = "---\ncreator: agent-1\n---\n\n# Title\nBody.\n"
+    shared.write_text(shared_text)
+
+    # Simulate the post-symlink state: view_dir already holds a byte-identical
+    # copy of shared content, and no manifest has ever been written.
+    (view_dir / "a.md").write_text(shared_text)
+
+    manifest = load_manifest(public_root, "agent-1")
+    assert manifest == {}
+
+    harvested = harvest_drafts(view_dir, shared_notes_dir, manifest)
+
+    assert harvested == []
+    assert shared.read_text() == shared_text  # untouched
+
+    groups = group_notes([_note_and_meta(shared)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    assert (view_dir / "a.md").read_text() == shared_text
+    assert (view_dir / "index.md").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Regression: clobber window (agent edit lands between harvest and copy-back) #
+# --------------------------------------------------------------------------- #
+
+
+def test_notes_clobber_window_edit_survives_and_is_harvested_next_pass(tmp_path):
+    public_root, shared_notes_dir, view_dir = _shared_and_view(tmp_path)
+    shared = shared_notes_dir / "a.md"
+    shared.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody v1.\n")
+
+    groups = group_notes([_note_and_meta(shared)], {})
+    ranked = rank_groups(groups, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked)
+
+    # Pass N: harvest runs first and sees nothing new (view still matches
+    # what the framework wrote)...
+    manifest = load_manifest(public_root, "agent-1")
+    harvest_drafts(view_dir, shared_notes_dir, manifest)
+
+    # ...but before generate_notes_view's copy-back runs, the agent writes a
+    # NEW edit directly into the view -- the clobber window this test covers.
+    view_note = view_dir / "a.md"
+    view_note.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody v2 -- mid-pass agent edit.\n")
+
+    groups2 = group_notes([_note_and_meta(shared)], {})
+    ranked2 = rank_groups(groups2, {})
+    generate_notes_view(view_dir, shared_notes_dir, public_root, "agent-1", {}, ranked2)
+
+    # The mid-pass edit must survive -- not be clobbered by the framework's
+    # (stale, pre-edit) copy-back write.
+    assert "Body v2" in view_note.read_text()
+    # And shared state must NOT have silently absorbed the framework's write
+    # as if it were the agent's edit -- it still holds what harvest_drafts
+    # actually harvested this pass (v1; v2 arrived after harvest ran).
+    assert "Body v1" in shared.read_text()
+
+    # Next pass: harvest_drafts() must pick up the mid-pass edit, because the
+    # manifest entry for it was NOT overwritten with the (unwritten) v1 hash.
+    manifest2 = load_manifest(public_root, "agent-1")
+    harvested = harvest_drafts(view_dir, shared_notes_dir, manifest2)
+
+    assert "a.md" in harvested
+    assert "Body v2" in shared.read_text()
+
+
+def test_skills_clobber_window_edit_survives_and_is_harvested_next_pass(tmp_path, monkeypatch):
+    import coral.hub.publication as publication_mod
+
+    public_root, shared_skills_dir, view_skills_dir = _shared_and_view_skills(tmp_path)
+    skill_dir = shared_skills_dir / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("v1\n")
+    generate_skills_view(view_skills_dir, shared_skills_dir, public_root, "agent-1")
+
+    real_harvest_skills = publication_mod.harvest_skills
+
+    def _harvest_then_midpass_edit(view_dir, shared_dir, manifest):
+        # Run the real harvest first (as generate_skills_view would), then
+        # simulate an agent write landing in the window between that
+        # harvest and the copy-back mirror that follows in the same pass.
+        result = real_harvest_skills(view_dir, shared_dir, manifest)
+        (view_dir / "my-skill" / "SKILL.md").write_text("v2 -- mid-pass edit\n")
+        return result
+
+    monkeypatch.setattr(publication_mod, "harvest_skills", _harvest_then_midpass_edit)
+    try:
+        generate_skills_view(view_skills_dir, shared_skills_dir, public_root, "agent-1")
+    finally:
+        monkeypatch.setattr(publication_mod, "harvest_skills", real_harvest_skills)
+
+    # The mid-pass edit must survive in the view...
+    assert (view_skills_dir / "my-skill" / "SKILL.md").read_text() == "v2 -- mid-pass edit\n"
+    # ...and shared state must still hold what harvest actually saw (v1).
+    assert (shared_skills_dir / "my-skill" / "SKILL.md").read_text() == "v1\n"
+
+    # Next pass: the real harvest_skills() picks up the edit because the
+    # manifest wasn't overwritten with the (unwritten) v1 hash.
+    harvested = generate_skills_view(view_skills_dir, shared_skills_dir, public_root, "agent-1")
+
+    assert "my-skill/SKILL.md" in harvested
+    assert (shared_skills_dir / "my-skill" / "SKILL.md").read_text() == "v2 -- mid-pass edit\n"
+
+
+# --------------------------------------------------------------------------- #
+# Regression: stamp_verdicts() must never write coral_verified: unverifiable  #
+# --------------------------------------------------------------------------- #
+
+
+def test_stamp_verdicts_unverifiable_renders_as_unverified_not_verified(tmp_path):
+    public_root, shared_notes_dir, _view_dir = _shared_and_view(tmp_path)
+    note = shared_notes_dir / "a.md"
+    note.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody.\n")
+
+    verdict = Verdict(verified="unverifiable", confidence="medium", reason="no evidence cited")
+    stamp_verdicts(shared_notes_dir, {note: verdict})
+
+    # The literal string "unverifiable" must never land in the frontmatter.
+    assert "coral_verified: unverifiable" not in note.read_text()
+
+    entries = list_notes(tmp_path)
+    formatted = format_notes_list(entries)
+
+    assert formatted.endswith("[unverified]")
+    assert "[verified" not in formatted
+
+
+def test_stamp_verdicts_transition_from_verified_to_unverifiable_clears_stale_verified(tmp_path):
+    public_root, shared_notes_dir, _view_dir = _shared_and_view(tmp_path)
+    note = shared_notes_dir / "a.md"
+    note.write_text("---\ncreator: agent-1\n---\n\n# Title\nBody.\n")
+
+    stamp_verdicts(
+        shared_notes_dir,
+        {note: Verdict(verified=True, confidence="high", reason="evidence matches attempt")},
+    )
+    assert format_notes_list(list_notes(tmp_path)).endswith("[verified/high]")
+
+    # Re-stamp: this pass the citation no longer resolves (e.g. the attempt
+    # it cited disappeared). The stale coral_verified: true must not keep
+    # rendering the note as verified.
+    stamp_verdicts(
+        shared_notes_dir,
+        {note: Verdict(verified="unverifiable", confidence="medium", reason="cited attempt not found")},
+    )
+    formatted2 = format_notes_list(list_notes(tmp_path))
+
+    assert formatted2.endswith("[unverified]")
+    assert "[verified" not in formatted2
