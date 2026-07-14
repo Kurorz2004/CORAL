@@ -87,20 +87,64 @@ _CACHE_FILENAME = "consolidations.json"
 # --------------------------------------------------------------------------- #
 
 
+def _extract_text_from_stream(stdout: str) -> str:
+    """Concatenate assistant text blocks from ``--output-format stream-json``.
+
+    Some model routers (observed with openrouter-backed aliases) interleave
+    ``thinking``/``redacted_thinking`` blocks in an order that leaves the
+    CLI's final ``result`` field empty even though the assistant did emit
+    text. Collecting every ``text`` block from the assistant events is robust
+    to that; the ``result`` event is used only as a fallback.
+    """
+    texts: list[str] = []
+    fallback = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "assistant":
+            content = (event.get("message") or {}).get("content") or []
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        texts.append(str(block.get("text") or ""))
+        elif event.get("type") == "result":
+            fallback = str(event.get("result") or "")
+    joined = "\n".join(t for t in texts if t.strip())
+    return joined if joined.strip() else fallback
+
+
 def default_llm_call(prompt: str, *, model: str, timeout: int) -> str:
-    """Run one blocking ``claude -p`` call and return its stdout.
+    """Run one blocking ``claude -p`` call and return the assistant's text.
 
     The only I/O primitive in this module that isn't pure. Tests must never
     call this directly (they inject a fake ``llm_call`` instead) — monkeypatch
     it to raise if it needs asserting-against.
 
-    Raises ``RuntimeError`` on a non-zero exit or empty stdout. A
-    ``subprocess.TimeoutExpired`` is deliberately not caught here — it
-    propagates to the caller (:func:`run_consolidation_pass` catches it as
-    part of its broad ``except Exception`` around the ``llm_call`` call).
+    Uses ``--output-format stream-json`` and extracts the assistant text
+    blocks itself (see :func:`_extract_text_from_stream` for why the CLI's
+    plain-text output cannot be trusted with routed model aliases).
+
+    Raises ``RuntimeError`` on a non-zero exit or when no assistant text can
+    be extracted. A ``subprocess.TimeoutExpired`` is deliberately not caught
+    here — it propagates to the caller (:func:`run_consolidation_pass`
+    catches it as part of its broad ``except Exception`` around the
+    ``llm_call`` call).
     """
     result = subprocess.run(
-        ["claude", "-p", prompt, "--model", model],
+        [
+            "claude",
+            "-p",
+            prompt,
+            "--model",
+            model,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -110,9 +154,10 @@ def default_llm_call(prompt: str, *, model: str, timeout: int) -> str:
         raise RuntimeError(
             f"consolidator LLM call exited {result.returncode}: {result.stderr.strip()}"
         )
-    if not result.stdout.strip():
-        raise RuntimeError("consolidator LLM call returned empty stdout")
-    return result.stdout
+    text = _extract_text_from_stream(result.stdout)
+    if not text.strip():
+        raise RuntimeError("consolidator LLM call returned no assistant text")
+    return text
 
 
 # --------------------------------------------------------------------------- #

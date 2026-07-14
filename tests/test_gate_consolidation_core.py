@@ -841,3 +841,44 @@ def test_orchestrator_member_read_text_oserror_skips_group(tmp_path, monkeypatch
     assert load_consolidation_cache(public_root) == {}
     assert a.exists()
     assert b.exists()
+
+
+# --------------------------------------------------------------------------- #
+# _extract_text_from_stream (the routed-alias empty-result workaround)        #
+# --------------------------------------------------------------------------- #
+
+from coral.hub import consolidation  # noqa: E402
+
+
+def test_extract_text_from_stream_collects_text_despite_empty_result():
+    """Routed aliases can emit text + thinking blocks yet an empty result field."""
+    stream = "\n".join(
+        [
+            '{"type": "system", "subtype": "init"}',
+            '{"type": "assistant", "message": {"content": '
+            '[{"type": "text", "text": "TITLE: merged"}]}}',
+            '{"type": "assistant", "message": {"content": '
+            '[{"type": "thinking", "thinking": "..."}]}}',
+            '{"type": "assistant", "message": {"content": '
+            '[{"type": "redacted_thinking", "data": "xyz"}]}}',
+            '{"type": "result", "subtype": "success", "result": ""}',
+            "not json at all",
+        ]
+    )
+    assert consolidation._extract_text_from_stream(stream) == "TITLE: merged"
+
+
+def test_extract_text_from_stream_falls_back_to_result_field():
+    stream = "\n".join(
+        [
+            '{"type": "assistant", "message": {"content": '
+            '[{"type": "thinking", "thinking": "..."}]}}',
+            '{"type": "result", "subtype": "success", "result": "BODY only"}',
+        ]
+    )
+    assert consolidation._extract_text_from_stream(stream) == "BODY only"
+
+
+def test_extract_text_from_stream_empty_when_nothing_usable():
+    assert consolidation._extract_text_from_stream("") == ""
+    assert consolidation._extract_text_from_stream('{"type": "result"}') == ""
