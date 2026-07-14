@@ -1519,3 +1519,461 @@ def test_publication_gate_on_rerun_preserves_existing_real_dir_and_drafts(tmp_pa
     assert notes_dir.is_dir() and not notes_dir.is_symlink()
     assert draft.read_text() == "agent draft, not yet harvested\n"
     assert (notes_dir / "note.md").read_text() == (public / "notes" / "note.md").read_text()
+
+
+# --------------------------------------------------------------------------- #
+# Bug 2 regression: housekeeping entries seed as per-file symlinks, not      #
+# real per-agent copies (harvest never ingests them -- see notes._is_user_note)#
+# --------------------------------------------------------------------------- #
+
+
+def test_publication_gate_seeds_housekeeping_entries_as_symlinks_user_notes_as_copies(tmp_path):
+    """``notes.md``, any ``_``-prefixed aggregate, and a top-level ``raw/``
+    dir are consolidate-owned housekeeping the publication pass never
+    harvests (``coral.hub.notes._is_user_note``) -- they must seed as
+    per-entry symlinks into shared state, not real per-agent copies that
+    would silently diverge and collide via last-writer-wins. Ordinary user
+    notes still seed as real copies."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    _seed_state_root(public)
+    (public / "notes" / "_connections.md").write_text("# Connections\nshared aggregate\n")
+    (public / "notes" / "notes.md").write_text("legacy single-file notes\n")
+    (public / "notes" / "raw").mkdir()
+    (public / "notes" / "raw" / "capture.md").write_text("raw capture\n")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=True)
+
+    notes_dir = worktree / ".claude" / "notes"
+    assert notes_dir.is_dir() and not notes_dir.is_symlink()
+
+    # User note: real copy.
+    assert (notes_dir / "note.md").is_file() and not (notes_dir / "note.md").is_symlink()
+
+    # Housekeeping: per-entry symlinks straight into shared state.
+    assert (notes_dir / "_connections.md").is_symlink()
+    assert (notes_dir / "_connections.md").resolve() == (public / "notes" / "_connections.md").resolve()
+    assert (notes_dir / "notes.md").is_symlink()
+    assert (notes_dir / "notes.md").resolve() == (public / "notes" / "notes.md").resolve()
+    assert (notes_dir / "raw").is_symlink()
+    assert (notes_dir / "raw").resolve() == (public / "notes" / "raw").resolve()
+
+
+# --------------------------------------------------------------------------- #
+# Task 9 — manager wiring (AgentManager._run_publication_pass)                #
+# --------------------------------------------------------------------------- #
+
+
+def _make_manager(
+    tmp_path: Path,
+    *,
+    publication_gate: bool,
+    knowledge: bool = True,
+    islands_count: int = 1,
+):
+    """A real ``AgentManager`` (mirrors test_manager_reliability.py's
+    ``test_monitor_loop_stall_watchdog_does_not_crash_multi_island`` pattern)
+    with 2 agents, but no live subprocess -- ``paths``/``handles`` are set
+    directly rather than going through ``start_all()``."""
+    from coral.agent.manager import AgentManager
+    from coral.workspace.project import ProjectPaths
+
+    cfg = CoralConfig.from_dict(
+        {
+            "task": {"name": "t", "description": "d"},
+            "agents": {
+                "count": 2,
+                "timeout": 1,
+                "publication_gate": publication_gate,
+                "knowledge": knowledge,
+            },
+            "islands": {"count": islands_count},
+        }
+    )
+    mgr = AgentManager(cfg)
+    coral_dir = tmp_path / ".coral"
+    mgr.paths = ProjectPaths(
+        results_dir=tmp_path,
+        task_dir=tmp_path,
+        run_dir=tmp_path,
+        coral_dir=coral_dir,
+        agents_dir=tmp_path / "agents",
+        repo_dir=tmp_path / "repo",
+    )
+    return mgr, coral_dir
+
+
+def _make_handle(agent_id: str, worktree_path: Path, log_path: Path):
+    from coral.agent.runtime import AgentHandle
+
+    worktree_path.mkdir(parents=True, exist_ok=True)
+    return AgentHandle(agent_id=agent_id, process=None, worktree_path=worktree_path, log_path=log_path)
+
+
+def test_run_publication_pass_gate_on_harvests_verifies_and_regenerates_views(tmp_path):
+    """End-to-end wiring: a real scored attempt plus a note citing it, sitting
+    as an agent-authored draft in one agent's served view, gets harvested
+    into shared state, verified + stamped, and both agents' regenerated
+    views carry the ranked note plus a generated index."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id, agent2_id = (s.agent_id for s in mgr.specs)
+
+    (coral_dir / "public" / "notes").mkdir(parents=True)
+    (coral_dir / "public" / "attempts").mkdir(parents=True)
+
+    commit_hash = "a" * 40
+    write_attempt(
+        coral_dir,
+        Attempt(
+            commit_hash=commit_hash,
+            agent_id=agent1_id,
+            title="did a thing",
+            score=0.42,
+            status="improved",
+            parent_hash=None,
+            timestamp="2026-03-14T17:00:00-00:00",
+        ),
+    )
+
+    agent1_worktree = tmp_path / "agents" / agent1_id
+    agent2_worktree = tmp_path / "agents" / agent2_id
+    mgr.handles = [
+        _make_handle(agent1_id, agent1_worktree, tmp_path / "a1.log"),
+        _make_handle(agent2_id, agent2_worktree, tmp_path / "a2.log"),
+    ]
+    for wt in (agent1_worktree, agent2_worktree):
+        (wt / ".claude" / "notes").mkdir(parents=True)
+        (wt / ".claude" / "skills").mkdir(parents=True)
+
+    note_path = agent1_worktree / ".claude" / "notes" / "finding.md"
+    note_path.write_text(
+        "---\n"
+        f"creator: {agent1_id}\n"
+        "evidence:\n"
+        f"  attempt: {commit_hash[:12]}\n"
+        '  score: "0.4200"\n'
+        "---\n\n# Finding\nA shared finding.\n"
+    )
+
+    mgr._run_publication_pass()
+
+    shared_note = coral_dir / "public" / "notes" / "finding.md"
+    assert shared_note.is_file()
+    assert "coral_verified: true" in shared_note.read_text()
+
+    for wt in (agent1_worktree, agent2_worktree):
+        index_text = (wt / ".claude" / "notes" / "index.md").read_text()
+        assert "Finding" in index_text
+        assert "verified/high" in index_text
+
+
+def test_run_publication_pass_gate_off_is_a_full_noop(tmp_path):
+    """Gate off: the very first guard returns before touching disk at all --
+    no ``.coral/public/`` gets created, and the agent's view is untouched."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=False)
+    agent1_id = mgr.specs[0].agent_id
+    worktree = tmp_path / "agents" / agent1_id
+    mgr.handles = [_make_handle(agent1_id, worktree, tmp_path / "a1.log")]
+    (worktree / ".claude" / "notes").mkdir(parents=True)
+    (worktree / ".claude" / "skills").mkdir(parents=True)
+
+    mgr._run_publication_pass()
+
+    assert not (coral_dir / "public").exists()
+    assert list((worktree / ".claude" / "notes").iterdir()) == []
+    assert list((worktree / ".claude" / "skills").iterdir()) == []
+
+
+def test_run_publication_pass_stabilizes_after_one_follow_up_pass(tmp_path, monkeypatch):
+    """Change-detection stores the PRE-pass signature (the guard-time
+    signature that triggered the run), not one recomputed after the pass
+    body finishes (see _run_publication_pass's docstring / Bug 1 fix). A
+    consequence: a pass's own writes (index.md, manifests, ...) make the
+    very next tick's signature differ from that stored baseline, so exactly
+    one follow-up pass runs right after any active pass. Once that
+    follow-up's writes stop changing anything, the signature stabilizes and
+    a third call short-circuits without re-entering the pass body.
+
+    This covers the empty-notes case; see
+    ``test_run_publication_pass_settles_after_one_follow_up_with_a_real_note``
+    for the same settling behavior with a real user note in play (which also
+    exercises the Bug 3 harvest-manifest-reconciliation fix -- without it,
+    a real note never settles at all)."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id = mgr.specs[0].agent_id
+    worktree = tmp_path / "agents" / agent1_id
+    mgr.handles = [_make_handle(agent1_id, worktree, tmp_path / "a1.log")]
+    (coral_dir / "public" / "notes").mkdir(parents=True)
+    (coral_dir / "public" / "attempts").mkdir(parents=True)
+    (worktree / ".claude" / "notes").mkdir(parents=True)
+    (worktree / ".claude" / "skills").mkdir(parents=True)
+
+    mgr._run_publication_pass()  # first call: runs the real (empty) pass
+    signature_after_first_call = mgr._last_publication_signature
+    assert signature_after_first_call is not None
+
+    calls: list[int] = []
+    monkeypatch.setattr(mgr, "_do_publication_pass", lambda: calls.append(1))
+
+    mgr._run_publication_pass()  # second call: the first pass's own writes
+    # (e.g. the view's generated index.md) changed the signature -> the
+    # guard does NOT short-circuit; exactly one follow-up pass runs.
+    assert calls == [1]
+    signature_after_second_call = mgr._last_publication_signature
+    assert signature_after_second_call != signature_after_first_call
+
+    mgr._run_publication_pass()  # third call: the (stubbed, no-op) follow-up
+    # changed nothing on disk -> now it genuinely short-circuits.
+    assert calls == [1]
+    assert mgr._last_publication_signature == signature_after_second_call
+
+
+def test_run_publication_pass_settles_after_one_follow_up_with_a_real_note(tmp_path, monkeypatch):
+    """Bug 3 regression (reviewer-reproduced hot loop, 14+ consecutive
+    passes): once a real user note exists, harvest must record what it
+    reconciled (:func:`coral.hub.publication._harvest_from_view`'s
+    in-place manifest mutation, persisted via ``save_manifest`` before the
+    same pass's regenerate step) or the freshly-stamped shared copy looks
+    like a still-unsynced draft forever -- re-harvested every tick (wiping
+    the stamp), re-stamped, mtimes advance, the pre-pass signature never
+    stabilizes, and the full pass body runs on every monitor tick forever.
+
+    With the fix: one active pass, exactly one cheap follow-up, then stable
+    forever -- the stamp is never wiped or re-timestamped, the note lands
+    in the agent's manifest, and the agent's own view ends up holding the
+    stamped copy (not the pristine draft)."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id = mgr.specs[0].agent_id
+    worktree = tmp_path / "agents" / agent1_id
+    mgr.handles = [_make_handle(agent1_id, worktree, tmp_path / "a1.log")]
+    (coral_dir / "public" / "notes").mkdir(parents=True)
+    (coral_dir / "public" / "attempts").mkdir(parents=True)
+    (worktree / ".claude" / "notes").mkdir(parents=True)
+    (worktree / ".claude" / "skills").mkdir(parents=True)
+
+    view_note = worktree / ".claude" / "notes" / "finding.md"
+    view_note.write_text("---\ncreator: agent-1\n---\n\n# Finding\nA real, agent-authored note.\n")
+
+    calls: list[int] = []
+    real_do_pass = mgr._do_publication_pass
+
+    def _counting_do_pass():
+        calls.append(1)
+        real_do_pass()
+
+    monkeypatch.setattr(mgr, "_do_publication_pass", _counting_do_pass)
+
+    for _ in range(5):
+        mgr._run_publication_pass()
+
+    # (a) exactly one active pass + one follow-up -- every tick after that
+    # short-circuits at the signature guard, forever (not a hot loop).
+    assert len(calls) == 2
+
+    shared_note = coral_dir / "public" / "notes" / "finding.md"
+    meta_after_settle, _ = _parse_frontmatter(shared_note.read_text())
+    assert "coral_checked_at" in meta_after_settle
+    checked_at_after_settle = meta_after_settle["coral_checked_at"]
+
+    for _ in range(3):  # a few more ticks: must stay perfectly stable
+        mgr._run_publication_pass()
+    assert len(calls) == 2  # still no additional pass body invocations
+
+    # (b) the stamp is never wiped or re-timestamped by a later tick.
+    meta_still, _ = _parse_frontmatter(shared_note.read_text())
+    assert meta_still["coral_checked_at"] == checked_at_after_settle
+
+    # (c) the note landed in the agent's manifest.
+    manifest = load_manifest(coral_dir / "public", agent1_id, kind="notes")
+    assert "finding.md" in manifest
+
+    # (d) the agent's own view copy ends up holding the stamped version,
+    # not the pristine pre-stamp draft.
+    view_text = view_note.read_text()
+    assert "coral_checked_at" in view_text
+    assert "coral_confidence" in view_text
+
+
+def test_mid_pass_agent_write_is_harvested_on_the_next_tick(tmp_path, monkeypatch):
+    """Bug 1 regression: an agent write that lands during the pass window --
+    after this tick's guard signature was captured, but before the pass
+    body finishes -- must not be folded into the stored (pre-pass)
+    baseline. It's invisible to *this* tick's harvest (which already ran
+    before the write landed), but it must not be masked forever: because
+    the stored baseline is the PRE-pass signature, the next tick's disk
+    state differs from it and the write is harvested then."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id = mgr.specs[0].agent_id
+    worktree = tmp_path / "agents" / agent1_id
+    mgr.handles = [_make_handle(agent1_id, worktree, tmp_path / "a1.log")]
+    (coral_dir / "public" / "notes").mkdir(parents=True)
+    (coral_dir / "public" / "attempts").mkdir(parents=True)
+    (worktree / ".claude" / "notes").mkdir(parents=True)
+    (worktree / ".claude" / "skills").mkdir(parents=True)
+
+    mid_pass_note = worktree / ".claude" / "notes" / "mid-pass.md"
+    real_generate_notes_view = generate_notes_view
+
+    def _write_mid_pass_note_at_end(*args, **kwargs):
+        result = real_generate_notes_view(*args, **kwargs)
+        mid_pass_note.write_text(
+            "---\ncreator: agent-1\n---\n\n# Mid-pass\nWritten during the pass body.\n"
+        )
+        return result
+
+    monkeypatch.setattr("coral.agent.manager.generate_notes_view", _write_mid_pass_note_at_end)
+
+    mgr._run_publication_pass()  # tick 1: writes mid_pass_note at the END of the pass body
+
+    shared_mid_pass_note = coral_dir / "public" / "notes" / "mid-pass.md"
+    assert mid_pass_note.exists()
+    # Not harvested THIS tick -- it landed after this tick's harvest step ran.
+    assert not shared_mid_pass_note.exists()
+
+    monkeypatch.undo()  # restore the real generate_notes_view for tick 2
+
+    mgr._run_publication_pass()  # tick 2 must not be short-circuited/masked
+
+    assert shared_mid_pass_note.is_file()
+    assert "Written during the pass body" in shared_mid_pass_note.read_text()
+
+
+def test_run_publication_pass_swallows_exceptions(tmp_path, monkeypatch, caplog):
+    """An exception raised deep in the pass body (here: view regeneration)
+    must be logged, never propagate out of _run_publication_pass."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id = mgr.specs[0].agent_id
+    worktree = tmp_path / "agents" / agent1_id
+    mgr.handles = [_make_handle(agent1_id, worktree, tmp_path / "a1.log")]
+    (coral_dir / "public" / "notes").mkdir(parents=True)
+    (coral_dir / "public" / "attempts").mkdir(parents=True)
+    (worktree / ".claude" / "notes").mkdir(parents=True)
+    (worktree / ".claude" / "skills").mkdir(parents=True)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("coral.agent.manager.generate_notes_view", _boom)
+
+    with caplog.at_level(logging.ERROR):
+        mgr._run_publication_pass()  # must not raise
+
+    assert any("Publication gate pass failed" in record.message for record in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# Bug 2 regression: full-pass end-to-end -- housekeeping stays a shared      #
+# symlink and is never harvested, stamped, or pruned                        #
+# --------------------------------------------------------------------------- #
+
+
+def test_housekeeping_symlink_shared_across_agents_and_untouched_by_pass(tmp_path):
+    """A housekeeping aggregate (e.g. ``_connections.md``) is seeded as a
+    per-file symlink into shared state for every agent -- so an edit
+    through one agent's view is immediately visible through another
+    agent's view (same shared file, no pass required), and a full
+    publication pass leaves it completely alone afterwards: not harvested,
+    not stamped, not pruned, still a symlink in both views."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id, agent2_id = (s.agent_id for s in mgr.specs)
+
+    public = coral_dir / "public"
+    (public / "notes").mkdir(parents=True)
+    (public / "attempts").mkdir(parents=True)
+    (public / "skills").mkdir(parents=True)
+    (public / "notes" / "_connections.md").write_text("# Connections\ninitial\n")
+
+    agent1_worktree = tmp_path / "agents" / agent1_id
+    agent2_worktree = tmp_path / "agents" / agent2_id
+    for wt in (agent1_worktree, agent2_worktree):
+        wt.mkdir(parents=True)
+        setup_shared_state(wt, coral_dir, ".claude", knowledge=True, publication_gate=True)
+
+    mgr.handles = [
+        _make_handle(agent1_id, agent1_worktree, tmp_path / "a1.log"),
+        _make_handle(agent2_id, agent2_worktree, tmp_path / "a2.log"),
+    ]
+
+    agent1_connections = agent1_worktree / ".claude" / "notes" / "_connections.md"
+    agent2_connections = agent2_worktree / ".claude" / "notes" / "_connections.md"
+    assert agent1_connections.is_symlink()
+    assert agent2_connections.is_symlink()
+
+    # Agent 1 appends through its own view.
+    with agent1_connections.open("a") as f:
+        f.write("agent-1's addition\n")
+
+    # Same shared file -- agent 2's view sees the edit immediately, no pass
+    # required, and the shared copy carries it too.
+    assert agent2_connections.read_text() == agent1_connections.read_text()
+    assert (public / "notes" / "_connections.md").read_text() == agent1_connections.read_text()
+    assert "agent-1's addition" in agent2_connections.read_text()
+
+    mgr._run_publication_pass()
+
+    # Untouched by the pass: no coral_* stamp fields, not in either agent's
+    # notes manifest, still a symlink in both views.
+    final_content = (public / "notes" / "_connections.md").read_text()
+    assert "coral_verified" not in final_content
+    assert "coral_confidence" not in final_content
+    assert "coral_checked_at" not in final_content
+    assert agent1_connections.is_symlink()
+    assert agent2_connections.is_symlink()
+
+    manifest1 = load_manifest(public, agent1_id, kind="notes")
+    manifest2 = load_manifest(public, agent2_id, kind="notes")
+    assert "_connections.md" not in manifest1
+    assert "_connections.md" not in manifest2
+
+
+def test_raw_dir_and_notes_md_never_manifested_stamped_or_pruned(tmp_path):
+    """A top-level ``raw/`` dir and the legacy ``notes.md`` file are
+    consolidate-owned housekeeping, not user notes -- neither ever lands in
+    a view manifest, gets stamped, or gets pruned by a publication pass.
+    Both stay symlinks, consistent with the seeding rule, across a full
+    pass that also processes a genuine user note normally."""
+    mgr, coral_dir = _make_manager(tmp_path, publication_gate=True)
+    agent1_id = mgr.specs[0].agent_id
+
+    public = coral_dir / "public"
+    (public / "notes").mkdir(parents=True)
+    (public / "attempts").mkdir(parents=True)
+    (public / "skills").mkdir(parents=True)
+    (public / "notes" / "notes.md").write_text("legacy single-file notes\n")
+    (public / "notes" / "raw").mkdir()
+    (public / "notes" / "raw" / "capture.md").write_text("raw capture, never a user note\n")
+    (public / "notes" / "user-note.md").write_text(
+        "---\ncreator: agent-1\n---\n\n# Finding\nA real user note.\n"
+    )
+
+    agent1_worktree = tmp_path / "agents" / agent1_id
+    agent1_worktree.mkdir(parents=True)
+    setup_shared_state(agent1_worktree, coral_dir, ".claude", knowledge=True, publication_gate=True)
+
+    mgr.handles = [_make_handle(agent1_id, agent1_worktree, tmp_path / "a1.log")]
+
+    view_notes_dir = agent1_worktree / ".claude" / "notes"
+    assert (view_notes_dir / "notes.md").is_symlink()
+    assert (view_notes_dir / "raw").is_symlink()
+    assert (view_notes_dir / "raw").resolve() == (public / "notes" / "raw").resolve()
+    assert (view_notes_dir / "user-note.md").is_file()
+    assert not (view_notes_dir / "user-note.md").is_symlink()
+
+    mgr._run_publication_pass()
+
+    manifest = load_manifest(public, agent1_id, kind="notes")
+    assert "notes.md" not in manifest
+    assert "raw" not in manifest
+    assert not any(k.startswith("raw/") for k in manifest)
+
+    # Still symlinks after the pass -- never rewritten or pruned.
+    assert (view_notes_dir / "notes.md").is_symlink()
+    assert (view_notes_dir / "raw").is_symlink()
+    assert (public / "notes" / "notes.md").read_text() == "legacy single-file notes\n"
+    assert (public / "notes" / "raw" / "capture.md").read_text() == "raw capture, never a user note\n"
+
+    # Sanity check the pass actually ran and processed the real user note.
+    index_text = (view_notes_dir / "index.md").read_text()
+    assert "Finding" in index_text

@@ -31,6 +31,8 @@ from typing import Any, Literal
 from coral.hub.attempts import _attempts_dir, read_attempt
 from coral.hub.notes import (
     UNATTRIBUTED_CREATOR,
+    _is_user_note,
+    _iter_user_note_files,
     _parse_frontmatter,
     _parse_note_file,
     _sort_key,
@@ -430,12 +432,25 @@ def render_index(ranked_groups: list[Group], verdicts: dict[Path, Verdict], base
 # stamps, then regenerates each view. A per-agent manifest records what the
 # framework last wrote so agent writes are never clobbered.
 #
+# The notes side of this only ever touches USER notes (``coral.hub.notes.
+# _is_user_note``): housekeeping/system entries -- ``notes.md``, any
+# ``_``-prefixed aggregate file (e.g. ``_connections.md``,
+# ``_open-questions.md``), and anything under a top-level ``raw/`` dir --
+# are never harvested, never mirrored into a view, and never pruned/stamped.
+# Under the gate those files are seeded as per-file symlinks into shared
+# state at worktree setup time (``coral.workspace.worktree.
+# setup_shared_state``), so every agent's copy already *is* the one shared
+# file -- exactly the old whole-directory-symlink semantics for that
+# subset, sidestepping the last-writer-wins collision a harvested real copy
+# would otherwise cause.
+#
 # Pass order (every call site follows this, and the functions below are
 # designed so calling them in this order is the natural thing to do):
 #
 #   1. harvest_drafts() / harvest_skills() - fold agent writes sitting in the
 #      view into shared state, using the manifest from the *previous* pass to
-#      tell an agent draft from a framework-written file.
+#      tell an agent draft from a framework-written file. PERSIST the result
+#      (see below) before step 4.
 #   2. stamp_verdicts()                    - verify_note() + write verdicts
 #      into the now-current shared notes.
 #   3. group_notes() / rank_groups()       - cluster + order the (now
@@ -448,6 +463,29 @@ def render_index(ranked_groups: list[Group], verdicts: dict[Path, Verdict], base
 # as ground truth and overwrites the view from it, so any agent edit still
 # sitting only in the view would be lost if harvest hadn't already folded it
 # into shared state first.
+#
+# Manifest handoff between steps 1 and 4 (Bug 3 fix): harvest_drafts() /
+# harvest_skills() mutate the ``manifest`` dict they're given IN PLACE,
+# recording the hash of every file they just reconciled with shared state
+# (copied, or found already identical there) -- see _harvest_from_view()'s
+# docstring. Step 4's regenerate (via _mirror_into_view()) needs to see
+# that exact hash as its "previous pass" baseline to recognize the view
+# copy as framework-owned-and-unmodified and safely overwrite it with the
+# (possibly just-stamped, step 2) target content. But _mirror_into_view()
+# always does its OWN load_manifest() call rather than accepting a
+# pre-loaded dict -- so if steps 1 and 4 are two different calls (as the
+# notes side is: harvest_drafts() in AgentManager._do_publication_pass()'s
+# step 1, generate_notes_view() in its step 4) or even just two calls
+# inside the same function (as generate_skills_view() below), the harvest
+# step's in-memory mutation MUST be persisted via save_manifest() before
+# the regenerate step's load_manifest() call runs, or it's invisible.
+# Every call site that harvests must therefore call save_manifest() right
+# after harvest, before regenerate: AgentManager._do_publication_pass()
+# does so explicitly between its steps 1 and 4; generate_skills_view()
+# does so internally between its own harvest and mirror calls. Skipping
+# this turns every stamped note into a permanent false "still an unsynced
+# agent draft", which gets re-harvested (silently wiping the stamp) and
+# re-stamped every single tick forever -- the pass never settles.
 
 _MANIFEST_DIR = ".publication"
 
@@ -606,6 +644,34 @@ def _harvest_from_view(
     to what's in ``shared_dir`` is a no-op — this is what makes harvesting
     a view that started as a plain copy of shared state a no-op too.
 
+    Mutates ``manifest`` IN PLACE (Bug 3 fix): every file inspected here
+    that ends up content-reconciled with ``shared_dir`` this call — both a
+    file actually copied AND a file skipped because ``shared_dir`` already
+    holds identical (post-transform) content — gets ``manifest[rel]`` set
+    to ``current_hash``, the sha256 of the view file's raw, PRE-transform,
+    current on-disk bytes. That's the exact value a same-pass
+    :func:`_mirror_into_view` call needs as ``prev_hash`` to recognize this
+    file as framework-owned-and-unmodified-since-harvest and legitimately
+    overwrite it with the (possibly just-stamped) target content. Without
+    this, the view copy would look like it diverged from every candidate
+    hash (data changed underneath it between harvest and mirror, from this
+    same pass's stamping) and would be left alone forever — and the next
+    pass's harvest, still seeing no manifest entry, would re-harvest the
+    untouched, now-stale view copy right back over shared state, silently
+    wiping whatever verify/stamp just wrote and looping forever. A file
+    skipped because it already matched ``manifest`` (framework-owned,
+    genuinely unmodified) is left alone — its entry is already correct.
+    An unreadable file (``current_hash is None``) is skipped without being
+    recorded.
+
+    This mutation is only visible to callers holding a reference to the
+    same ``manifest`` object in memory. A caller whose next read of this
+    agent's manifest goes through a *separate* :func:`load_manifest` call
+    (rather than reusing this same dict) must persist the mutation first
+    via :func:`save_manifest` — see :func:`generate_skills_view` and
+    ``AgentManager._do_publication_pass`` for the two call sites that do,
+    and the module docstring's pass-order note above for why.
+
     Returns the view-relative POSIX paths actually written.
     """
     view_dir = Path(view_dir)
@@ -617,8 +683,10 @@ def _harvest_from_view(
     for path in sorted(p for p in view_dir.rglob(glob) if p.is_file() and not exclude(p)):
         rel = path.relative_to(view_dir).as_posix()
         current_hash = _sha256_file(path)
-        if current_hash is None or manifest.get(rel) == current_hash:
-            continue  # framework-owned and unmodified, or unreadable
+        if current_hash is None:
+            continue  # unreadable
+        if manifest.get(rel) == current_hash:
+            continue  # framework-owned and unmodified -- manifest entry already correct
 
         try:
             data = path.read_bytes()
@@ -628,9 +696,11 @@ def _harvest_from_view(
             data = transform(data)
         dest = shared_dir / rel
         if dest.exists() and _sha256_file(dest) == _sha256_bytes(data):
-            continue  # already identical in shared -> no-op
+            manifest[rel] = current_hash  # already identical in shared -> reconciled, no write needed
+            continue
 
         _atomic_write_bytes(dest, data)
+        manifest[rel] = current_hash
         harvested.append(rel)
 
     return harvested
@@ -641,21 +711,35 @@ def harvest_drafts(
 ) -> list[str]:
     """Copy agent-authored/modified notes from the view into shared state.
 
-    :func:`_harvest_from_view` wrapper: ``*.md`` only, ``index.md`` always
-    excluded (it's generated — see :func:`render_index`), and the
-    framework-appended see-also stub stripped from a draft's content
+    :func:`_harvest_from_view` wrapper: ``*.md`` only, and only *user* notes
+    (:func:`coral.hub.notes._is_user_note`, evaluated relative to
+    ``view_dir`` since the view mirrors ``shared_notes_dir``'s structure
+    file-for-file) -- this excludes ``index.md`` (generated, see
+    :func:`render_index`) along with every other housekeeping entry
+    (``notes.md``, ``_``-prefixed aggregates, top-level ``raw/``). Those are
+    seeded as per-file symlinks into shared state at worktree setup time
+    (``coral.workspace.worktree.setup_shared_state``), so an agent's edit to
+    one is already a write to the shared file directly -- harvesting it here
+    too would collide two agents' real copies via last-writer-wins. The
+    framework-appended see-also stub is stripped from a draft's content
     before it's compared/written (see :func:`strip_see_also_stub`).
+
+    Mutates ``manifest`` in place with every reconciled file's hash -- see
+    :func:`_harvest_from_view`'s docstring for the exact contract and why
+    it matters. The caller (``AgentManager._do_publication_pass``) persists
+    it via :func:`save_manifest` right after this call.
     """
 
     def _strip(data: bytes) -> bytes:
         return strip_see_also_stub(data.decode("utf-8")).encode("utf-8")
 
+    view_dir = Path(view_dir)
     return _harvest_from_view(
         view_dir,
         shared_notes_dir,
         manifest,
         glob="*.md",
-        exclude=lambda p: p.name == "index.md",
+        exclude=lambda p: not _is_user_note(p, view_dir),
         transform=_strip,
     )
 
@@ -839,14 +923,21 @@ def generate_notes_view(
     note above); ``verdicts``/``ranked_groups`` are their output, and
     ``shared_notes_dir`` is treated as ground truth.
 
-    Assembles a verbatim-copy content map of every ``*.md`` under
-    ``shared_notes_dir`` — except a group representative, which gets the
-    see-also stub appended (see :func:`strip_see_also_stub`), linking its
-    group's other members by path relative to ``view_dir`` — and passes
-    the generated ``index.md`` (:func:`render_index`, in ``ranked_groups``
-    order — call :func:`rank_groups` first) through as
-    :func:`_mirror_into_view`'s ``unconditional`` entry. See that
-    function's docstring for the write/guard/prune/manifest contract.
+    Assembles a verbatim-copy content map of every *user note*
+    (:func:`coral.hub.notes._is_user_note`, via :func:`_iter_user_note_files`)
+    under ``shared_notes_dir`` — except a group representative, which gets
+    the see-also stub appended (see :func:`strip_see_also_stub`), linking
+    its group's other members by path relative to ``view_dir`` — plus the
+    generated ``index.md`` (:func:`render_index`, in ``ranked_groups``
+    order — call :func:`rank_groups` first), passed through as
+    :func:`_mirror_into_view`'s ``unconditional`` entry. Housekeeping
+    entries (``notes.md``, ``_``-prefixed aggregates, top-level ``raw/``)
+    are excluded from this mirrored set entirely — never written here,
+    never pruned, never see-also-stubbed. They're served instead via the
+    per-file symlinks into shared state that ``coral.workspace.worktree.
+    setup_shared_state`` seeds at worktree setup time, so every agent's
+    view already *is* the one shared file for those. See that function's
+    docstring for the write/guard/prune/manifest contract.
     """
     view_dir = Path(view_dir)
     shared_notes_dir = Path(shared_notes_dir)
@@ -876,19 +967,16 @@ def generate_notes_view(
             rep_links[rep_rel] = links
 
     files: dict[str, bytes] = {}
-    if shared_notes_dir.is_dir():
-        for src in sorted(shared_notes_dir.rglob("*.md")):
-            if not src.is_file():
-                continue
-            rel = src.relative_to(shared_notes_dir).as_posix()
-            try:
-                content = src.read_text()
-            except OSError:
-                continue
-            links = rep_links.get(rel)
-            if links:
-                content = _append_see_also_stub(content, links)
-            files[rel] = content.encode("utf-8")
+    for src in _iter_user_note_files(shared_notes_dir):
+        rel = src.relative_to(shared_notes_dir).as_posix()
+        try:
+            content = src.read_text()
+        except OSError:
+            continue
+        links = rep_links.get(rel)
+        if links:
+            content = _append_see_also_stub(content, links)
+        files[rel] = content.encode("utf-8")
 
     # base_dir=shared_notes_dir (not view_dir): the view mirrors
     # shared_notes_dir's relative structure file-for-file, so the two
@@ -909,6 +997,12 @@ def harvest_skills(
     :func:`_harvest_from_view` wrapper: every file, recursively, no
     exclusion or transform — neither ``index.md`` nor the see-also stub
     concept applies to skills.
+
+    Mutates ``manifest`` in place with every reconciled file's hash -- see
+    :func:`_harvest_from_view`'s docstring for the exact contract and why
+    it matters. :func:`generate_skills_view` (the only caller) persists it
+    via :func:`save_manifest` right after this call, before its own
+    :func:`_mirror_into_view` call reloads it.
     """
     return _harvest_from_view(view_skills_dir, shared_skills_dir, manifest, glob="*")
 
@@ -927,6 +1021,14 @@ def generate_skills_view(
     back into ``view_skills_dir`` verbatim (every file, no ``unconditional``
     entry).
 
+    ``harvest_skills`` mutates its ``manifest`` dict in place with what it
+    reconciled (see its docstring / Bug 3 fix), but ``_mirror_into_view``
+    reloads the manifest itself via its own :func:`load_manifest` call
+    rather than reusing this in-memory dict -- so the mutation is persisted
+    via :func:`save_manifest` here, between the two calls, or it would be
+    invisible to the mirror step and this pass's harvested/reconciled files
+    would look unsynced forever (see the module docstring's pass-order note).
+
     Returns the view-relative POSIX paths harvested into shared state.
     """
     view_skills_dir = Path(view_skills_dir)
@@ -936,6 +1038,7 @@ def generate_skills_view(
 
     manifest = load_manifest(public_root, agent_id, kind="skills")
     harvested = harvest_skills(view_skills_dir, shared_skills_dir, manifest)
+    save_manifest(public_root, agent_id, manifest, kind="skills")
 
     files: dict[str, bytes] = {}
     for src in sorted(p for p in shared_skills_dir.rglob("*") if p.is_file()):

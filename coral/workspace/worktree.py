@@ -190,16 +190,31 @@ def setup_shared_state(
 
     With ``publication_gate=True`` (and ``knowledge=True``), ``notes/`` and
     ``skills/`` are *not* symlinked. Instead each is created as a real
-    directory in the worktree, seeded with a verbatim recursive copy of the
-    current shared-state content. This mirrors the first-run migration
-    semantics of ``coral.hub.publication``: the agent's view starts
-    byte-identical to shared state, so the first harvest pass sees no diff
-    and is a no-op. Every other ``_SHARED_STATE_ITEMS`` entry is still
-    symlinked exactly as when the gate is off — this is v1 of the gate,
-    scoped to the notes/skills channel only. When ``publication_gate=False``
-    (the default), behavior is byte-identical to pre-gate code: this is the
-    experiment's control arm. ``knowledge=False`` always wins over the gate
-    (no notes/skills of either kind get created at all).
+    directory in the worktree, seeded from the current shared-state content
+    (see :func:`_seed_gated_notes_dir` for ``notes/``'s per-file split;
+    ``skills/`` has no housekeeping-file concept, so it's a verbatim
+    ``shutil.copytree``). This mirrors the first-run migration semantics of
+    ``coral.hub.publication``: the agent's view starts content-identical to
+    shared state, so the first harvest pass sees no diff and is a no-op.
+    ``notes/`` seeding is per-entry: ordinary user notes
+    (``coral.hub.notes._is_user_note``) are seeded as real file copies (the
+    agent's draft copy, harvested/regenerated each publication pass), while
+    housekeeping entries present at setup time — ``notes.md``, any
+    ``_``-prefixed aggregate file, and a top-level ``raw/`` dir — are seeded
+    as per-file (or per-dir, for ``raw/``) symlinks into shared state
+    instead, preserving vanilla shared-write semantics for those
+    consolidate-owned aggregates: every agent's ``_connections.md`` is the
+    literal same shared file, exactly as under the old whole-directory
+    symlink. Known limitation (gate v1): a *new* housekeeping file an agent
+    creates after this setup call has no shared counterpart yet to symlink
+    to, so it stays local to that agent rather than becoming shared —
+    vanilla (non-gated) mode would have shared it immediately. Every other
+    ``_SHARED_STATE_ITEMS`` entry is still symlinked exactly as when the
+    gate is off — this is v1 of the gate, scoped to the notes/skills
+    channel only. When ``publication_gate=False`` (the default), behavior
+    is byte-identical to pre-gate code: this is the experiment's control
+    arm. ``knowledge=False`` always wins over the gate (no notes/skills of
+    either kind get created at all).
 
     Self-heal: if a prior run (gate off, or an earlier pass before the gate
     turned on) left ``notes/``/``skills/`` as a symlink and the gate is now
@@ -248,7 +263,13 @@ def setup_shared_state(
                 dst.unlink()
             if not dst.exists():
                 src.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst)
+                if item == "notes":
+                    # Per-entry split: user notes copied, housekeeping
+                    # entries symlinked -- see _seed_gated_notes_dir.
+                    _seed_gated_notes_dir(src, dst)
+                else:
+                    # skills/ has no housekeeping-file concept -- verbatim.
+                    shutil.copytree(src, dst)
             # else: already a real directory (this worktree was already
             # gated) -- never touch it again, it may hold agent drafts not
             # yet harvested.
@@ -324,6 +345,55 @@ _SHARED_STATE_ITEMS: tuple[str, ...] = (
 # seeds as real directories instead of symlinks. v1 is single-island only and
 # scoped to the notes/skills channel -- see setup_shared_state's docstring.
 _PUBLICATION_GATE_ITEMS: frozenset[str] = frozenset({"notes", "skills"})
+
+
+def _seed_gated_notes_dir(src: Path, dst: Path) -> None:
+    """Seed a gated agent's ``notes/`` view (``publication_gate=True``) from shared state.
+
+    Called once, when ``dst`` doesn't exist yet (see the call site in
+    :func:`setup_shared_state`) -- ``src`` is the shared-state notes dir for
+    this island, already guaranteed to exist.
+
+    Per top-level entry in ``src``:
+
+    - A **user note** (``coral.hub.notes._is_user_note`` -- an ordinary
+      note file, or any subdirectory other than ``raw/``) is copied as a
+      real file/dir: the agent's local draft copy, harvested into shared
+      state and the view regenerated from it on each publication pass (see
+      ``coral.hub.publication``).
+    - A **housekeeping** entry (``notes.md``, any ``_``-prefixed aggregate
+      file, or the top-level ``raw/`` dir) is instead symlinked, per-entry,
+      straight into shared state -- so every agent keeps writing the SAME
+      shared file for these consolidate-owned aggregates, exactly the old
+      whole-directory-symlink semantics for that subset. This matters
+      because the publication pass never harvests housekeeping entries (see
+      ``coral.hub.publication.harvest_drafts``): a real per-agent copy would
+      silently diverge and collide via last-writer-wins the moment two
+      agents both touched it.
+
+    Known limitation (gate v1): a housekeeping file an agent creates
+    *after* this call (e.g. a brand-new ``_new-aggregate.md``) has no
+    shared counterpart yet to symlink to, so it stays a real, agent-local
+    file rather than becoming shared -- vanilla (non-gated) mode would have
+    shared it immediately, since ``notes/`` there is one directory symlink
+    covering any new file.
+    """
+    from coral.hub.notes import _is_user_note
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(src.iterdir()):
+        target = dst / entry.name
+        if _is_user_note(entry, src):
+            if entry.is_dir():
+                shutil.copytree(entry, target)
+            else:
+                shutil.copy2(entry, target)
+            continue
+        try:
+            rel = os.path.relpath(entry.resolve(), dst.resolve())
+            target.symlink_to(rel)
+        except (ValueError, OSError):
+            target.symlink_to(entry.resolve())
 
 
 def repoint_shared_state(
