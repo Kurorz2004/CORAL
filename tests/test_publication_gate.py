@@ -8,6 +8,7 @@ land the gate's verification logic.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from coral.hub.publication import (
     verify_note,
 )
 from coral.types import Attempt
+from coral.workspace.worktree import repoint_shared_state, setup_shared_state
 
 # --------------------------------------------------------------------------- #
 # Task 1 — config flag
@@ -1322,3 +1324,198 @@ def test_stamp_verdicts_transition_from_verified_to_unverifiable_clears_stale_ve
 
     assert formatted2.endswith("[unverified]")
     assert "[verified" not in formatted2
+
+
+# --------------------------------------------------------------------------- #
+# Task 8 — worktree symlinks gated by publication_gate                        #
+# --------------------------------------------------------------------------- #
+
+
+def _seed_state_root(state_root: Path) -> None:
+    """Minimal shared-state tree: attempts/logs/heartbeat/eval_logs plumbing
+    plus notes/skills seeded with real content, mirroring what
+    ``_build_island_subtree`` seeds for a knowledge=True island."""
+    for sub in ("attempts", "logs", "heartbeat", "eval_logs"):
+        (state_root / sub).mkdir(parents=True, exist_ok=True)
+    (state_root / "notes").mkdir(parents=True, exist_ok=True)
+    (state_root / "notes" / "note.md").write_text(
+        "---\ncreator: agent-1\n---\n\n# Note\nShared finding.\n"
+    )
+    (state_root / "skills" / "my-skill").mkdir(parents=True, exist_ok=True)
+    (state_root / "skills" / "my-skill" / "SKILL.md").write_text("# My Skill\n")
+
+
+def test_publication_gate_on_seeds_real_notes_and_skills_dirs(tmp_path):
+    """Gate ON + knowledge ON: notes/skills become real dirs, seeded byte-
+    identical to shared state; the rest of the channel stays symlinked."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    _seed_state_root(public)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=True)
+
+    shared = worktree / ".claude"
+    notes_dir = shared / "notes"
+    skills_dir = shared / "skills"
+    assert notes_dir.is_dir() and not notes_dir.is_symlink()
+    assert skills_dir.is_dir() and not skills_dir.is_symlink()
+    assert (notes_dir / "note.md").read_text() == (public / "notes" / "note.md").read_text()
+    assert (skills_dir / "my-skill" / "SKILL.md").read_text() == "# My Skill\n"
+
+    for item in ("attempts", "logs", "heartbeat", "eval_logs"):
+        link = shared / item
+        assert link.is_symlink(), f"{item} must remain a symlink under the gate"
+
+
+def test_publication_gate_off_notes_skills_stay_symlinks(tmp_path):
+    """Control arm: gate OFF must be byte-identical to pre-gate behavior --
+    notes/skills are plain symlinks, exactly like every other shared item."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    _seed_state_root(public)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=False)
+
+    shared = worktree / ".claude"
+    for item in ("notes", "skills"):
+        link = shared / item
+        assert link.is_symlink(), f"{item} must be a symlink when publication_gate is off"
+        assert link.resolve() == (public / item).resolve()
+
+
+def test_publication_gate_on_knowledge_off_ablation_prunes_notes_skills(tmp_path):
+    """knowledge=False wins over the gate: no notes/skills of either kind."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    for sub in ("attempts", "logs", "heartbeat", "eval_logs"):
+        (public / sub).mkdir(parents=True)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=False, publication_gate=True)
+
+    shared = worktree / ".claude"
+    assert not (shared / "notes").exists()
+    assert not (shared / "notes").is_symlink()
+    assert not (shared / "skills").exists()
+    assert not (shared / "skills").is_symlink()
+
+
+def test_publication_gate_selfheals_preexisting_symlink_into_seeded_real_dir(tmp_path):
+    """A worktree set up before the gate flipped on (or under the gate off)
+    has notes/ as a symlink; the next setup_shared_state call with the gate
+    on must convert it into a seeded real dir, not leave the stale link."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    _seed_state_root(public)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=False)
+    notes_dir = worktree / ".claude" / "notes"
+    skills_dir = worktree / ".claude" / "skills"
+    assert notes_dir.is_symlink()
+    assert skills_dir.is_symlink()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=True)
+
+    assert notes_dir.is_dir() and not notes_dir.is_symlink()
+    assert skills_dir.is_dir() and not skills_dir.is_symlink()
+    assert (notes_dir / "note.md").read_text() == (public / "notes" / "note.md").read_text()
+    assert (skills_dir / "my-skill" / "SKILL.md").read_text() == "# My Skill\n"
+
+
+def test_repoint_shared_state_skips_real_dir_notes_and_warns(tmp_path, caplog):
+    """The gate is v1 single-island only: repoint_shared_state must not
+    rmtree a real notes/ dir (that would destroy un-harvested agent
+    drafts) -- it skips that entry and logs a warning instead."""
+    coral_dir = tmp_path / ".coral"
+    island0 = coral_dir / "islands" / "0"
+    _seed_state_root(island0)
+    (coral_dir / "islands" / "1").mkdir(parents=True)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", island_id="0", publication_gate=True)
+    notes_dir = worktree / ".claude" / "notes"
+    assert notes_dir.is_dir() and not notes_dir.is_symlink()
+    (notes_dir / "draft.md").write_text("agent draft, not yet harvested\n")
+
+    with caplog.at_level(logging.WARNING):
+        repoint_shared_state(worktree, coral_dir, ".claude", new_island_id="1")
+
+    # Skipped: still the same real dir, contents intact.
+    assert notes_dir.is_dir() and not notes_dir.is_symlink()
+    assert (notes_dir / "draft.md").read_text() == "agent draft, not yet harvested\n"
+    assert (notes_dir / "note.md").read_text() == (island0 / "notes" / "note.md").read_text()
+    assert any(
+        "notes" in record.message and "real directory" in record.message
+        for record in caplog.records
+    )
+
+    # Everything else still repoints normally to island 1.
+    attempts_link = worktree / ".claude" / "attempts"
+    assert attempts_link.is_symlink()
+    assert attempts_link.resolve() == (coral_dir / "islands" / "1" / "attempts").resolve()
+    assert (worktree / ".coral_island").read_text() == "1"
+
+
+# --------------------------------------------------------------------------- #
+# Regression: control-arm lock -- gate OFF must run the legacy self-heal      #
+# --------------------------------------------------------------------------- #
+
+
+def test_publication_gate_off_migrates_preexisting_real_notes_and_skills_dirs(tmp_path):
+    """Control-arm lock: mirrors test_workspace.py::test_setup_shared_state_
+    migrates_real_roles_dir but for notes/skills. Gate OFF must still run the
+    pre-existing, item-agnostic self-heal (migrate a real local dir's
+    contents into shared state, then replace it with a symlink) -- exactly
+    like every other _SHARED_STATE_ITEMS entry. Regression for a bug where a
+    gate-off-only skip silently disabled this migration for notes/skills."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    (public / "notes").mkdir(parents=True)
+    (public / "skills").mkdir(parents=True)
+    worktree = tmp_path / "worktree"
+    (worktree / ".claude" / "notes").mkdir(parents=True)
+    (worktree / ".claude" / "skills").mkdir(parents=True)
+    # An agent wrote directly into a real local dir before the symlink
+    # behavior applied here -- must not be lost.
+    (worktree / ".claude" / "notes" / "agent-1.md").write_text("local note content")
+    (worktree / ".claude" / "skills" / "agent-skill.md").write_text("local skill content")
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=False)
+
+    notes_link = worktree / ".claude" / "notes"
+    skills_link = worktree / ".claude" / "skills"
+    assert notes_link.is_symlink()
+    assert skills_link.is_symlink()
+    assert (public / "notes" / "agent-1.md").read_text() == "local note content"
+    assert (public / "skills" / "agent-skill.md").read_text() == "local skill content"
+
+
+def test_publication_gate_on_rerun_preserves_existing_real_dir_and_drafts(tmp_path):
+    """Re-running setup_shared_state with the gate on against an already-
+    gated worktree must never touch an existing real notes/ dir -- an
+    un-harvested agent draft (and the originally seeded content) survives
+    fully intact."""
+    coral_dir = tmp_path / ".coral"
+    public = coral_dir / "public"
+    _seed_state_root(public)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=True)
+    notes_dir = worktree / ".claude" / "notes"
+    draft = notes_dir / "draft.md"
+    draft.write_text("agent draft, not yet harvested\n")
+
+    setup_shared_state(worktree, coral_dir, ".claude", knowledge=True, publication_gate=True)
+
+    assert notes_dir.is_dir() and not notes_dir.is_symlink()
+    assert draft.read_text() == "agent draft, not yet harvested\n"
+    assert (notes_dir / "note.md").read_text() == (public / "notes" / "note.md").read_text()

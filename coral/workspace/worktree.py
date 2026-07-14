@@ -170,6 +170,7 @@ def setup_shared_state(
     shared_dir_name: str = ".claude",
     island_id: str | int | None = None,
     knowledge: bool = True,
+    publication_gate: bool = False,
 ) -> None:
     """Create a shared state directory in the worktree with symlinks into the island root.
 
@@ -187,12 +188,40 @@ def setup_shared_state(
     a notes/ and skills/ directory that the ablation deleted — the same reason
     the grader link below is guarded on existence.
 
+    With ``publication_gate=True`` (and ``knowledge=True``), ``notes/`` and
+    ``skills/`` are *not* symlinked. Instead each is created as a real
+    directory in the worktree, seeded with a verbatim recursive copy of the
+    current shared-state content. This mirrors the first-run migration
+    semantics of ``coral.hub.publication``: the agent's view starts
+    byte-identical to shared state, so the first harvest pass sees no diff
+    and is a no-op. Every other ``_SHARED_STATE_ITEMS`` entry is still
+    symlinked exactly as when the gate is off — this is v1 of the gate,
+    scoped to the notes/skills channel only. When ``publication_gate=False``
+    (the default), behavior is byte-identical to pre-gate code: this is the
+    experiment's control arm. ``knowledge=False`` always wins over the gate
+    (no notes/skills of either kind get created at all).
+
+    Self-heal: if a prior run (gate off, or an earlier pass before the gate
+    turned on) left ``notes/``/``skills/`` as a symlink and the gate is now
+    on, the symlink is replaced with a seeded real directory. The reverse
+    direction needs no special case: when the gate is off, ``notes``/``skills``
+    fall through to the same pre-existing, item-agnostic self-heal below that
+    has always covered every ``_SHARED_STATE_ITEMS`` entry. That self-heal
+    moves only files shared state lacks and skips same-named ones, and its
+    rmdir of the leftover dir is guarded, so a gated directory whose files
+    exactly match shared state simply stays a real directory (harmless, no
+    data loss and no duplication) rather than being re-symlinked.
+    ``publication_gate=False`` always executes the pre-gate code path
+    byte-for-byte, for every item.
+
     Args:
         worktree_path: Path to the agent's git worktree
         coral_dir: Path to the shared .coral directory
         shared_dir_name: Name of the shared dir in the worktree (e.g. ".claude")
         island_id: The agent's island id (str/int), or None for single-island mode.
         knowledge: False to omit the knowledge channel (see ``agents.knowledge``).
+        publication_gate: True to seed notes/skills as real, verified-content
+            directories instead of symlinks (see ``agents.publication_gate``).
     """
     from coral.hub._island import island_root
 
@@ -212,6 +241,26 @@ def setup_shared_state(
     for item in items:
         src = state_root / item
         dst = shared_dir / item
+
+        if publication_gate and item in _PUBLICATION_GATE_ITEMS:
+            if dst.is_symlink():
+                # Self-heal: convert a stale symlink into a seeded real dir.
+                dst.unlink()
+            if not dst.exists():
+                src.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dst)
+            # else: already a real directory (this worktree was already
+            # gated) -- never touch it again, it may hold agent drafts not
+            # yet harvested.
+            continue
+
+        # Gate is off (or item isn't notes/skills) here -- falls straight
+        # into the pre-existing, item-agnostic self-heal below, exactly as
+        # every _SHARED_STATE_ITEMS entry has always been handled. A real
+        # notes/skills dir found at this point (e.g. left over from a run
+        # where the gate was on) is migrated into shared state and replaced
+        # with a symlink like any other item, not left untouched.
+
         # If a previous (buggy) run wrote into a real local dir at this path
         # instead of a symlink, migrate any files into the shared dir then
         # replace the local dir with a symlink.
@@ -271,6 +320,11 @@ _SHARED_STATE_ITEMS: tuple[str, ...] = (
     "eval_logs",
 )
 
+# The subset of _SHARED_STATE_ITEMS the publication gate (agents.publication_gate)
+# seeds as real directories instead of symlinks. v1 is single-island only and
+# scoped to the notes/skills channel -- see setup_shared_state's docstring.
+_PUBLICATION_GATE_ITEMS: frozenset[str] = frozenset({"notes", "skills"})
+
 
 def repoint_shared_state(
     worktree_path: Path,
@@ -292,6 +346,13 @@ def repoint_shared_state(
     when ``dst.exists()`` is True, and a symlink to the still-existing
     old island satisfies ``exists()``.
 
+    Publication-gate aware: the gate (v1) is single-island only, so a
+    ``notes``/``skills`` entry that is a real directory (not a symlink) --
+    i.e. this worktree was set up with ``publication_gate=True`` -- is left
+    alone: repointing it is skipped and a warning is logged, rather than
+    unlinking it (``rmtree``-ing a real dir here would destroy agent
+    drafts not yet harvested into shared state).
+
     Raises:
         ValueError: if ``new_island_id`` is None or fails island_root
             validation (path separators, etc.).
@@ -312,6 +373,14 @@ def repoint_shared_state(
         # (creating it lazily here keeps repoint idempotent even when the
         # destination island hasn't seen any agent activity yet).
         src.mkdir(parents=True, exist_ok=True)
+
+        if item in _PUBLICATION_GATE_ITEMS and dst.exists() and not dst.is_symlink():
+            logger.warning(
+                f"repoint_shared_state: {dst} is a real directory (publication gate "
+                "v1 is single-island only) -- skipping repoint to avoid destroying "
+                "agent drafts"
+            )
+            continue
 
         if dst.is_symlink():
             dst.unlink()
