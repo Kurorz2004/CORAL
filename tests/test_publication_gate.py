@@ -8,12 +8,20 @@ land the gate's verification logic.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 from coral.config import AgentConfig, CoralConfig, TaskConfig
 from coral.hub.attempts import write_attempt
 from coral.hub.notes import _parse_frontmatter, format_notes_list, list_notes, upsert_frontmatter
-from coral.hub.publication import verify_note
+from coral.hub.publication import (
+    Group,
+    Verdict,
+    group_notes,
+    rank_groups,
+    render_index,
+    verify_note,
+)
 from coral.types import Attempt
 
 # --------------------------------------------------------------------------- #
@@ -532,3 +540,338 @@ def test_verify_note_full_hash_citation_resolves_exact_match(tmp_path):
 
     assert verdict.verified is True
     assert verdict.confidence == "high"
+
+
+# --------------------------------------------------------------------------- #
+# Task 4 — group_notes()
+# --------------------------------------------------------------------------- #
+
+
+def _note_and_meta(path: Path) -> tuple[Path, dict]:
+    """Mirror how a real caller would drive group_notes: parse frontmatter once."""
+    meta, _ = _parse_frontmatter(path.read_text())
+    return path, meta
+
+
+def test_group_notes_rule2_similar_tags_forms_one_group(tmp_path):
+    # Clarke-Wright-like pair: different attempt hashes, tags nearly
+    # identical ({cw,2opt,relocate,swap} vs {cw,2opt,relocate,or-opt} ->
+    # jaccard 3/5 = 0.6 >= 0.5) -> one group via Rule 2.
+    notes_dir = tmp_path / "public" / "notes"
+    a = _write_note_file(
+        notes_dir / "a.md",
+        "creator: agent-1\n"
+        "created: 2026-03-10T00:00:00-00:00\n"
+        "tags: [cw, 2opt, relocate, swap]\n"
+        "evidence:\n  attempt: aaaa1111\n",
+        body="# Clarke-Wright with swap\nEarlier attempt.\n",
+    )
+    b = _write_note_file(
+        notes_dir / "b.md",
+        "creator: agent-2\n"
+        "created: 2026-03-12T00:00:00-00:00\n"
+        "tags: [cw, 2opt, relocate, or-opt]\n"
+        "evidence:\n  attempt: bbbb2222\n",
+        body="# Clarke-Wright with or-opt\nLater attempt.\n",
+    )
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified="unverifiable", confidence="medium", reason="pending"),
+    }
+
+    groups = group_notes(notes, verdicts)
+
+    assert len(groups) == 1
+    # a is the better-verified one (True beats "unverifiable") -> representative.
+    assert groups[0].representative == a
+    assert groups[0].see_also == [b]
+
+
+def test_group_notes_rule1_distinct_prefixes_resolve_to_same_attempt(tmp_path):
+    # Two DIFFERENT-LENGTH short prefixes (8 chars vs 16 chars) citing the
+    # same underlying attempt must both resolve to the same full hash and
+    # merge via Rule 1 -- not just the trivial short-vs-full-hash case.
+    write_attempt(tmp_path, _make_attempt(_FULL_HASH, score=0.42))
+    notes_dir = tmp_path / "public" / "notes"
+    prefix8 = _FULL_HASH[:8]
+    prefix16 = _FULL_HASH[:16]
+    assert prefix8 != prefix16
+    a = _write_note_file(
+        notes_dir / "a.md",
+        f"creator: agent-1\ncreated: 2026-03-10T00:00:00-00:00\nevidence:\n  attempt: {prefix8}\n",
+        body="# Note A\nBody.\n",
+    )
+    b = _write_note_file(
+        notes_dir / "b.md",
+        f"creator: agent-1\ncreated: 2026-03-11T00:00:00-00:00\nevidence:\n  attempt: {prefix16}\n",
+        body="# Note B\nBody.\n",
+    )
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+
+    groups = group_notes(notes, verdicts, coral_dir=tmp_path)
+
+    assert len(groups) == 1
+    # Same verdict tier -> most recent (b) wins representative.
+    assert groups[0].representative == b
+    assert groups[0].see_also == [a]
+
+
+def test_group_notes_disjoint_notes_stay_singletons(tmp_path):
+    notes_dir = tmp_path / "public" / "notes"
+    a = _write_note_file(
+        notes_dir / "a.md",
+        "creator: agent-1\ntags: [x, y]\nevidence:\n  attempt: aaaa1111\n",
+        body="# A\nBody.\n",
+    )
+    b = _write_note_file(
+        notes_dir / "b.md",
+        "creator: agent-2\ntags: [z, w]\nevidence:\n  attempt: bbbb2222\n",
+        body="# B\nBody.\n",
+    )
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+
+    groups = group_notes(notes, verdicts)
+
+    assert len(groups) == 2
+    assert {g.representative for g in groups} == {a, b}
+    assert all(g.see_also == [] for g in groups)
+
+
+def test_group_notes_transitive_merge_across_rules(tmp_path):
+    # A~B via Rule 1 (same attempt hash), B~C via Rule 2 (tags jaccard 0.5)
+    # -> one group of three, even though A and C share neither.
+    notes_dir = tmp_path / "public" / "notes"
+    a = _write_note_file(
+        notes_dir / "a.md",
+        "creator: agent-1\ncreated: 2026-03-10T00:00:00-00:00\nevidence:\n  attempt: cccc3333\n",
+        body="# A\nBody.\n",
+    )
+    b = _write_note_file(
+        notes_dir / "b.md",
+        "creator: agent-1\ncreated: 2026-03-11T00:00:00-00:00\n"
+        "tags: [p, q, r]\nevidence:\n  attempt: cccc3333\n",
+        body="# B\nBody.\n",
+    )
+    c = _write_note_file(
+        notes_dir / "c.md",
+        "creator: agent-1\ncreated: 2026-03-12T00:00:00-00:00\ntags: [p, q, s]\n",
+        body="# C\nBody.\n",
+    )
+    notes = [_note_and_meta(a), _note_and_meta(b), _note_and_meta(c)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+        c: Verdict(verified="unverifiable", confidence="medium", reason="no evidence cited"),
+    }
+
+    groups = group_notes(notes, verdicts)
+
+    assert len(groups) == 1
+    assert {groups[0].representative, *groups[0].see_also} == {a, b, c}
+
+
+def test_group_notes_jaccard_exactly_half_groups(tmp_path):
+    notes_dir = tmp_path / "public" / "notes"
+    a = _write_note_file(
+        notes_dir / "a.md", "creator: agent-1\ntags: [a, b]\n", body="# A\nBody.\n"
+    )
+    b = _write_note_file(
+        notes_dir / "b.md", "creator: agent-1\ntags: [a]\n", body="# B\nBody.\n"
+    )
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+
+    # {a,b} vs {a}: intersection 1, union 2 -> jaccard exactly 0.5 -> groups.
+    groups = group_notes(notes, verdicts)
+
+    assert len(groups) == 1
+
+
+def test_group_notes_jaccard_just_below_half_does_not_group(tmp_path):
+    notes_dir = tmp_path / "public" / "notes"
+    a = _write_note_file(
+        notes_dir / "a.md", "creator: agent-1\ntags: [a, b, c]\n", body="# A\nBody.\n"
+    )
+    b = _write_note_file(
+        notes_dir / "b.md", "creator: agent-1\ntags: [a, d, e]\n", body="# B\nBody.\n"
+    )
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+
+    # {a,b,c} vs {a,d,e}: intersection 1, union 5 -> jaccard 0.2 < 0.5 -> no group.
+    groups = group_notes(notes, verdicts)
+
+    assert len(groups) == 2
+
+
+def test_group_notes_empty_tags_never_group_via_rule2(tmp_path):
+    notes_dir = tmp_path / "public" / "notes"
+    a = _write_note_file(notes_dir / "a.md", "creator: agent-1\n", body="# A\nBody.\n")
+    b = _write_note_file(notes_dir / "b.md", "creator: agent-2\n", body="# B\nBody.\n")
+    notes = [_note_and_meta(a), _note_and_meta(b)]
+    verdicts = {
+        a: Verdict(verified=True, confidence="high", reason="ok"),
+        b: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+
+    groups = group_notes(notes, verdicts)
+
+    assert len(groups) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Task 5 — rank_groups() + render_index()
+# --------------------------------------------------------------------------- #
+
+
+def test_rank_groups_orders_by_tier_over_recency():
+    high = Path("verified_high.md")
+    unverifiable = Path("unverifiable.md")
+    refuted = Path("refuted.md")
+    failed = Path("failed.md")
+
+    # Deliberately reverse chronological order so tier (not recency) has to
+    # be the thing that produces the expected order.
+    groups = [
+        Group(representative=failed, see_also=[], recency=datetime(2026, 3, 15, tzinfo=UTC)),
+        Group(representative=refuted, see_also=[], recency=datetime(2026, 3, 14, tzinfo=UTC)),
+        Group(representative=unverifiable, see_also=[], recency=datetime(2026, 3, 13, tzinfo=UTC)),
+        Group(representative=high, see_also=[], recency=datetime(2026, 3, 12, tzinfo=UTC)),
+    ]
+    verdicts = {
+        high: Verdict(verified=True, confidence="high", reason="ok"),
+        unverifiable: Verdict(verified="unverifiable", confidence="medium", reason="pending"),
+        refuted: Verdict(verified=True, confidence="low", reason="self-declared refuted"),
+        failed: Verdict(verified=False, confidence="low", reason="score mismatch"),
+    }
+
+    ranked = rank_groups(groups, verdicts)
+
+    assert [g.representative for g in ranked] == [high, unverifiable, refuted, failed]
+
+
+def test_rank_groups_recency_breaks_ties_within_tier():
+    older = Path("older.md")
+    newer = Path("newer.md")
+    groups = [
+        Group(representative=older, see_also=[], recency=datetime(2026, 1, 1, tzinfo=UTC)),
+        Group(representative=newer, see_also=[], recency=datetime(2026, 6, 1, tzinfo=UTC)),
+    ]
+    verdicts = {
+        older: Verdict(verified=True, confidence="high", reason="ok"),
+        newer: Verdict(verified=True, confidence="high", reason="ok"),
+    }
+
+    ranked = rank_groups(groups, verdicts)
+
+    assert [g.representative for g in ranked] == [newer, older]
+
+
+def test_render_index_status_seealso_bottom_placement_and_header(tmp_path):
+    notes_dir = tmp_path / "public" / "notes"
+    rep = _write_note_file(
+        notes_dir / "rep.md",
+        "creator: agent-1\ncreated: 2026-03-12T00:00:00-00:00\n",
+        body="# Representative note\nBody.\n",
+    )
+    member = _write_note_file(
+        notes_dir / "member.md",
+        "creator: agent-2\ncreated: 2026-03-10T00:00:00-00:00\n",
+        body="# See-also note\nBody.\n",
+    )
+    refuted_note = _write_note_file(
+        notes_dir / "refuted.md",
+        "creator: agent-3\ncreated: 2026-03-09T00:00:00-00:00\n",
+        body="# Refuted note\nBody.\n",
+    )
+    failed_note = _write_note_file(
+        notes_dir / "failed.md",
+        "creator: agent-4\ncreated: 2026-03-08T00:00:00-00:00\n",
+        body="# Failed note\nBody.\n",
+    )
+
+    groups = [
+        Group(representative=rep, see_also=[member], recency=datetime(2026, 3, 12, tzinfo=UTC)),
+        Group(representative=refuted_note, see_also=[], recency=datetime(2026, 3, 9, tzinfo=UTC)),
+        Group(representative=failed_note, see_also=[], recency=datetime(2026, 3, 8, tzinfo=UTC)),
+    ]
+    verdicts = {
+        rep: Verdict(verified=True, confidence="high", reason="ok"),
+        member: Verdict(verified=True, confidence="high", reason="ok"),
+        refuted_note: Verdict(verified=True, confidence="low", reason="self-declared refuted"),
+        failed_note: Verdict(verified=False, confidence="low", reason="score mismatch"),
+    }
+
+    ranked = rank_groups(groups, verdicts)
+    text = render_index(ranked, verdicts, base_dir=notes_dir)
+
+    # Generated-file header, agents shouldn't hand-edit it.
+    assert "GENERATED" in text
+    assert "hand-edit" in text.lower()
+
+    # Status column, wording aligned with format_notes_list's tokens.
+    assert "[verified/high]" in text
+    assert "[refuted]" in text
+    assert "[failed]" in text
+
+    # See-also is an indented subline directly under its representative;
+    # refuted/failed land at the bottom, mirroring the ranking.
+    idx_rep = text.index("Representative note")
+    idx_member = text.index("See-also note")
+    idx_refuted = text.index("Refuted note")
+    idx_failed = text.index("Failed note")
+    assert idx_rep < idx_member < idx_refuted < idx_failed
+
+    seealso_line = next(ln for ln in text.splitlines() if "See-also note" in ln)
+    assert seealso_line.startswith("    ")
+    # Link is relative to base_dir (member.md lives directly in notes_dir),
+    # POSIX-style, never the absolute filesystem path.
+    assert "(member.md)" in seealso_line
+    assert str(member) not in text
+
+    # Deterministic: same input -> byte-identical output.
+    assert render_index(ranked, verdicts, base_dir=notes_dir) == text
+
+
+def test_render_index_missing_member_file_does_not_crash(tmp_path):
+    notes_dir = tmp_path / "public" / "notes"
+    rep = _write_note_file(
+        notes_dir / "rep.md",
+        "creator: agent-1\ncreated: 2026-03-12T00:00:00-00:00\n",
+        body="# Representative note\nBody.\n",
+    )
+    # A see-also member whose file was deleted/moved after grouping.
+    missing_member = notes_dir / "missing.md"
+    assert not missing_member.exists()
+
+    groups = [
+        Group(
+            representative=rep,
+            see_also=[missing_member],
+            recency=datetime(2026, 3, 12, tzinfo=UTC),
+        )
+    ]
+    verdicts = {rep: Verdict(verified=True, confidence="high", reason="ok")}
+
+    text = render_index(groups, verdicts, base_dir=notes_dir)
+
+    # Representative still renders normally.
+    assert "Representative note" in text
+    # Missing member degrades to its filename stem instead of crashing.
+    assert "missing" in text
+    assert "(missing.md)" in text
