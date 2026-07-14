@@ -265,6 +265,12 @@ class AgentConfig:
     knowledge: bool = True
     # NOTE: the shared-state subdirectories that constitute the knowledge
     # channel live in KNOWLEDGE_SUBDIRS (module level, below the dataclasses).
+    # Publication gate: verifies an agent's notes against the attempt store
+    # (claims get checked against real graded results) before peers read them.
+    # False (default) is byte-identical vanilla CORAL — notes/skills stay
+    # plain symlinks, nothing is checked or stamped. Only meaningful when
+    # ``agents.knowledge`` is True; a False knowledge channel has no notes to gate.
+    publication_gate: bool = False
     stagger_seconds: int = 0  # delay between spawning each agent (rate-limit backpressure)
 
     # Reliability: crash-burst circuit breaker.
