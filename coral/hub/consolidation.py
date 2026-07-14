@@ -384,15 +384,17 @@ def run_consolidation_pass(
        original member is atomically moved (``os.replace``, never copied)
        into ``<public_root>/note_archive/<group_id>/`` first; only once
        every member has been archived does the temp note become
-       ``consolidated-<group_id>.md`` in ``shared_notes_dir``. If any member
-       fails to archive (vanished mid-pass, cross-device dir, a locked
-       file, ...), archiving stops immediately, everything already archived
-       THIS group is moved back into ``shared_notes_dir`` on a best-effort
-       basis (each move attempted in its own try/except -- a rollback
-       failure is logged, never raised), the temp note is deleted, and the
-       group is recorded as failed. A group therefore never ends up
-       half-archived with its consolidated note already published, and
-       never gets published while a member is still missing.
+       ``consolidated-<group_id>.md`` in ``shared_notes_dir``. BOTH the
+       archive loop and the final publish ``os.replace`` share the same
+       rollback treatment: if either fails (a member vanished mid-pass, a
+       cross-device dir, a locked file, the rename to the final name itself
+       failing, ...), everything already archived THIS group is moved back
+       into ``shared_notes_dir`` on a best-effort basis (each move attempted
+       in its own try/except -- a rollback failure is logged, never
+       raised), the temp note is deleted, and the group is recorded as
+       failed. A group therefore never ends up half-archived with its
+       consolidated note already published, and never gets published while
+       a member is still missing.
     8. Failures record ``status: "failed"`` in the cache (still logged via
        the module logger) so a broken group isn't retried every pass either
        -- but member notes and the group itself are left completely
@@ -545,25 +547,14 @@ def run_consolidation_pass(
                 # Archive-first-then-publish (see docstring step 7): move
                 # every member into note_archive/<group_id>/ BEFORE
                 # publishing the consolidated note. A failure partway
-                # through is rolled back on a best-effort basis and never
-                # propagates.
+                # through EITHER step is rolled back on a best-effort basis
+                # and never propagates -- see _rollback_and_fail below,
+                # shared by both the archive loop and the final publish
+                # rename.
                 archive_dir = public_root / "note_archive" / group_id
                 archived: list[Path] = []
-                archive_error: OSError | None = None
-                try:
-                    archive_dir.mkdir(parents=True, exist_ok=True)
-                    for member_path in members_paths:
-                        os.replace(member_path, archive_dir / member_path.name)
-                        archived.append(member_path)
-                except OSError as exc:
-                    archive_error = exc
 
-                if archive_error is not None:
-                    logger.warning(
-                        "consolidation: group %s failed to archive a member: %r",
-                        group_id,
-                        archive_error,
-                    )
+                def _rollback_and_fail(reason: str) -> None:
                     for original_path in archived:
                         try:
                             os.replace(archive_dir / original_path.name, original_path)
@@ -575,11 +566,31 @@ def run_consolidation_pass(
                                 rollback_exc,
                             )
                     tmp_path.unlink(missing_ok=True)
-                    _fail(f"archiving members failed: {archive_error!r}")
+                    _fail(reason)
+
+                try:
+                    archive_dir.mkdir(parents=True, exist_ok=True)
+                    for member_path in members_paths:
+                        os.replace(member_path, archive_dir / member_path.name)
+                        archived.append(member_path)
+                except OSError as exc:
+                    logger.warning(
+                        "consolidation: group %s failed to archive a member: %r", group_id, exc
+                    )
+                    _rollback_and_fail(f"archiving members failed: {exc!r}")
                     continue
 
                 final_path = shared_notes_dir / f"consolidated-{group_id}.md"
-                os.replace(tmp_path, final_path)
+                try:
+                    os.replace(tmp_path, final_path)
+                except OSError as exc:
+                    logger.warning(
+                        "consolidation: group %s failed to publish consolidated note: %r",
+                        group_id,
+                        exc,
+                    )
+                    _rollback_and_fail(f"publishing consolidated note failed: {exc!r}")
+                    continue
 
                 cache[group_id] = {
                     "status": "consolidated",
