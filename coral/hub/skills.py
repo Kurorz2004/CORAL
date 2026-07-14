@@ -12,9 +12,13 @@ from coral.hub._island import island_root
 
 
 def _skills_dir(coral_dir: str | Path, island_id: str | int | None = None) -> Path:
-    d = island_root(coral_dir, island_id) / "skills"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    """Return the path to the skills directory.
+
+    Does NOT create the directory. Callers that read must handle a missing
+    directory gracefully; callers that write are responsible for creating it
+    first (``mkdir -p``, ``d.mkdir(parents=True, exist_ok=True)``, etc.).
+    """
+    return island_root(coral_dir, island_id) / "skills"
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -151,6 +155,8 @@ def skills_by(
     """
     skills_dir = _skills_dir(coral_dir, island_id)
     matched: list[Path] = []
+    if not skills_dir.is_dir():
+        return matched
     for sk_dir in sorted(skills_dir.iterdir()):
         if not sk_dir.is_dir():
             continue

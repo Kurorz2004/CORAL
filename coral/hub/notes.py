@@ -83,10 +83,13 @@ def _jsonsafe(value: Any) -> Any:
 
 
 def _notes_dir(coral_dir: str | Path, island_id: str | int | None = None) -> Path:
-    """Return the path to the notes directory, ensuring it exists."""
-    p = island_root(coral_dir, island_id) / "notes"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    """Return the path to the notes directory.
+
+    Does NOT create the directory. Callers that read must handle a missing
+    directory gracefully; callers that write are responsible for creating it
+    first (``mkdir -p``, ``p.mkdir(parents=True, exist_ok=True)``, etc.).
+    """
+    return island_root(coral_dir, island_id) / "notes"
 
 
 _SYSTEM_NOTE_FILENAMES = {"notes.md", "index.md"}
