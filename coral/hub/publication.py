@@ -123,6 +123,29 @@ def verify_note(
        (confidence "low", reason says so) rather than a falsification — an
        honestly-refuted note is still verified, just lower-confidence.
        Otherwise -> True/high.
+
+    Multi-attempt path (``evidence.attempts`` is a LIST instead of a single
+    ``evidence.attempt``, e.g. a framework-authored consolidated note that
+    spans several agents' attempts): each entry is a dict like ``{attempt:
+    <hash>, score: <num-or-str>}``. Every entry must resolve (same prefix
+    resolution as the single-attempt path) to exactly one attempt that is
+    real-budget and scored; an entry's ``score``, when present, must match
+    that attempt's score within ``_SCORE_TOLERANCE`` — an entry without a
+    ``score`` key passes vacuously once its hash resolves (it's citing the
+    attempt without making a numeric claim about it, nothing to check). The
+    ``creator`` == attempt.agent_id check is SKIPPED entirely in this path —
+    a framework aggregate legitimately spans agents, so creator can't be
+    checked against any single attempt's agent_id. Verdict: any entry with a
+    definite score mismatch -> False/low (checked as entries are scanned, so
+    it wins even if a different entry is also unresolvable — a proven-wrong
+    number is a stronger signal than "can't check this one"); else, if any
+    entry is unresolvable/ambiguous/missing/unscored/not-real-budget ->
+    unverifiable/medium; empty list -> unverifiable/medium ("no evidence
+    cited"), same as the no-``evidence.attempt`` case. Otherwise all entries
+    check out -> True/high, subject to the same self-declared-``refuted``
+    demotion as the single-attempt path (a consolidated note is framework-
+    authored and isn't expected to self-declare refuted, but the same rule
+    is applied uniformly in case it ever does).
     """
     note_path = Path(note_path)
     try:
@@ -136,6 +159,11 @@ def verify_note(
 
     evidence = meta.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
+
+    attempts_list = evidence.get("attempts")
+    if isinstance(attempts_list, list):
+        return _verify_note_multi_attempt(attempts_list, meta, coral_dir, island_id)
+
     attempt_ref = evidence.get("attempt")
     if not attempt_ref:
         return _unverifiable("no evidence cited")
@@ -186,6 +214,76 @@ def verify_note(
     return Verdict(verified=True, confidence="high", reason="evidence matches attempt")
 
 
+def _verify_note_multi_attempt(
+    attempts_list: list[Any],
+    meta: dict[str, Any],
+    coral_dir: str | Path,
+    island_id: str | int | None,
+) -> Verdict:
+    """The ``evidence.attempts`` (list) path of :func:`verify_note` — see its
+    docstring's "Multi-attempt path" section for the full predicate.
+    """
+    if not attempts_list:
+        return _unverifiable("no evidence cited")
+
+    any_unresolvable = False
+    for entry in attempts_list:
+        if not isinstance(entry, dict):
+            any_unresolvable = True
+            continue
+        raw = entry.get("attempt")
+        raw = str(raw).strip() if raw else ""
+        if not raw:
+            any_unresolvable = True
+            continue
+
+        commit_hash = _resolve_attempt_hash(coral_dir, raw, island_id)
+        if commit_hash is None:
+            any_unresolvable = True
+            continue
+
+        attempt = read_attempt(coral_dir, commit_hash, island_id=island_id)
+        if attempt is None or attempt.score is None or attempt.budget_class != BUDGET_CLASS_REAL:
+            any_unresolvable = True
+            continue
+
+        if "score" in entry:
+            raw_score = entry["score"]
+            try:
+                claimed = float(raw_score)
+            except (TypeError, ValueError):
+                return Verdict(
+                    verified=False,
+                    confidence="low",
+                    reason=f"evidence.attempts entry {raw!r} score={raw_score!r} is not a number",
+                )
+            if abs(claimed - attempt.score) > _SCORE_TOLERANCE:
+                return Verdict(
+                    verified=False,
+                    confidence="low",
+                    reason=(
+                        f"evidence.attempts entry {raw!r} score={claimed} does not match "
+                        f"attempt score {attempt.score}"
+                    ),
+                )
+
+    if any_unresolvable:
+        return _unverifiable(
+            "one or more evidence.attempts entries is absent, unscored, unresolvable/ambiguous, "
+            "or not real budget"
+        )
+
+    status = str(meta.get("status", "") or "").strip().lower()
+    if status == "refuted":
+        return Verdict(
+            verified=True,
+            confidence="low",
+            reason="evidence matches attempts; note self-declared refuted",
+        )
+
+    return Verdict(verified=True, confidence="high", reason="evidence matches attempts")
+
+
 # --------------------------------------------------------------------------- #
 # Grouping (anti-redundancy) + ranking + index rendering                      #
 # --------------------------------------------------------------------------- #
@@ -222,21 +320,47 @@ def _tag_set(meta: dict[str, Any]) -> set[str]:
     return set()
 
 
-def _cited_attempt_key(
+def _cited_attempt_keys(
     meta: dict[str, Any], coral_dir: str | Path | None, island_id: str | int | None
-) -> str | None:
-    """The value Rule 1 compares: the resolved full hash, else the raw citation."""
+) -> frozenset[str]:
+    """The set Rule 1 compares under set intersection: the single
+    ``evidence.attempt`` (if any) unioned with every ``evidence.attempts[].attempt``
+    (if the list evidence shape is used) — each resolved to the full commit
+    hash when possible, else falling back to the raw cited string (same
+    resolve-or-raw-string behavior as before, just unioned over every
+    citation the note carries instead of a single value). A note citing a
+    single attempt still yields a size-1 set — the special case that keeps
+    Rule 1 grouping behavior unchanged for existing (single-attempt) notes.
+    """
     evidence = meta.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
-    raw = evidence.get("attempt")
-    raw = str(raw).strip() if raw else ""
-    if not raw:
-        return None
-    if coral_dir is not None:
-        resolved = _resolve_attempt_hash(coral_dir, raw, island_id)
-        if resolved is not None:
-            return resolved
-    return raw
+
+    def _resolve_or_raw(raw: Any) -> str | None:
+        raw = str(raw).strip() if raw else ""
+        if not raw:
+            return None
+        if coral_dir is not None:
+            resolved = _resolve_attempt_hash(coral_dir, raw, island_id)
+            if resolved is not None:
+                return resolved
+        return raw
+
+    keys: set[str] = set()
+
+    single = _resolve_or_raw(evidence.get("attempt"))
+    if single is not None:
+        keys.add(single)
+
+    attempts_list = evidence.get("attempts")
+    if isinstance(attempts_list, list):
+        for entry in attempts_list:
+            if not isinstance(entry, dict):
+                continue
+            resolved = _resolve_or_raw(entry.get("attempt"))
+            if resolved is not None:
+                keys.add(resolved)
+
+    return frozenset(keys)
 
 
 def group_notes(
@@ -254,9 +378,15 @@ def group_notes(
     for it.
 
     Two notes merge (transitively) if either:
-      - Rule 1: they cite the same attempt — compared as the resolved full
-        commit hash when ``coral_dir`` is given and the citation resolves to
-        exactly one attempt, else the raw cited string.
+      - Rule 1: their cited-attempt sets intersect (see :func:`_cited_attempt_keys`
+        — each note's set is the resolved full commit hash, else the raw cited
+        string, for every attempt it cites: the single ``evidence.attempt``
+        plus every ``evidence.attempts[].attempt``). A note citing a single
+        attempt yields a size-1 set, so two such notes still only merge on
+        exact equality — the pre-existing single-attempt behavior is the
+        size-1 special case of this same rule, unchanged. A multi-attempt
+        (consolidated) note's larger set merges with any note that cites
+        *any one* of the same attempts.
       - Rule 2: both have non-empty ``tags`` and the Jaccard overlap of their
         tag sets is >= 0.5.
     """
@@ -278,12 +408,12 @@ def group_notes(
         if ri != rj:
             parent[ri] = rj
 
-    attempt_keys = [_cited_attempt_key(m, coral_dir, island_id) for m in metas]
+    attempt_keys = [_cited_attempt_keys(m, coral_dir, island_id) for m in metas]
     tag_sets = [_tag_set(m) for m in metas]
 
     for i in range(n):
         for j in range(i + 1, n):
-            if attempt_keys[i] is not None and attempt_keys[i] == attempt_keys[j]:
+            if attempt_keys[i] & attempt_keys[j]:
                 union(i, j)
                 continue
             if tag_sets[i] and tag_sets[j]:

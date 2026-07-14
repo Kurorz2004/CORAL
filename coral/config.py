@@ -271,6 +271,15 @@ class AgentConfig:
     # plain symlinks, nothing is checked or stamped. Only meaningful when
     # ``agents.knowledge`` is True; a False knowledge channel has no notes to gate.
     publication_gate: bool = False
+    # LLM note consolidator: an alias for a one-shot LLM call the publication
+    # gate uses to merge/summarize a group of notes into a single higher-
+    # quality note before serving. None (default) is feature OFF — no LLM
+    # call is ever made. Only meaningful when publication_gate is True (there
+    # would be nothing to consolidate into a served view otherwise).
+    gate_consolidator_model: str | None = None
+    # Bounded per-call timeout (seconds) for the consolidator LLM call, so a
+    # slow/hung call can't stall the publication pass indefinitely.
+    gate_consolidator_timeout: int = 120
     stagger_seconds: int = 0  # delay between spawning each agent (rate-limit backpressure)
 
     # Reliability: crash-burst circuit breaker.
