@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import json
 import logging
 import multiprocessing
@@ -48,6 +49,7 @@ from coral.agent.state import (
 )
 from coral.agent.warmstart import WarmStartRunner
 from coral.config import CoralConfig
+from coral.hub import consolidation
 from coral.hub._island import island_root
 from coral.hub.attempts import (
     agent_in_grader_queue,
@@ -69,6 +71,7 @@ from coral.hub.heartbeat import (
 )
 from coral.hub.notes import _iter_user_note_files, _parse_frontmatter
 from coral.hub.publication import (
+    Group,
     Verdict,
     generate_notes_view,
     generate_skills_view,
@@ -221,6 +224,12 @@ class AgentManager:
         # signature from the last completed _run_publication_pass() tick (see
         # that method) so an unchanged shared/view state is skipped cheaply.
         self._last_publication_signature: tuple[tuple[float, int], ...] | None = None
+        # Test-injection seam for the publication gate's LLM note
+        # consolidator (see :meth:`_effective_gate_llm_call`). None means
+        # "use config" (agents.gate_consolidator_model, via
+        # consolidation.default_llm_call) -- tests set this directly to a
+        # fake callable instead of exercising the real subprocess call.
+        self._gate_llm_call: Callable[[str], str] | None = None
 
     def _runtime_for(self, agent_id: str) -> AgentRuntime:
         """Return the runtime instance for an agent_id, creating one on demand.
@@ -1828,9 +1837,12 @@ class AgentManager:
         return tuple(_dir_mtime_signature(d) for d in dirs)
 
     def _run_publication_pass(self) -> None:
-        """One publication-gate tick: harvest -> verify/stamp -> group/rank
-        -> regenerate views (see ``coral.hub.publication``'s module
-        docstring for why that order is required).
+        """One publication-gate tick: harvest -> verify/stamp -> group ->
+        CONSOLIDATE (optional, LLM, verified) -> re-verify/re-group when it
+        fired -> rank -> regenerate views (see ``coral.hub.publication``'s
+        module docstring for why the harvest/verify/group/serve order is
+        required, and :meth:`_do_publication_pass` for the consolidation
+        step's own re-verify/re-group rationale).
 
         No-op unless ``agents.publication_gate`` and ``agents.knowledge``
         are both on. v1 is single-island only (``islands.count > 1`` skips
@@ -1881,13 +1893,62 @@ class AgentManager:
             # ran) -- never recompute here. See the docstring for why.
             self._last_publication_signature = signature
 
+    def _effective_gate_llm_call(self) -> Callable[[str], str] | None:
+        """The LLM callable :meth:`_do_publication_pass` should use for note
+        consolidation this pass, or ``None`` if consolidation is off.
+
+        ``self._gate_llm_call`` (a test-injection seam — see its docstring
+        in ``__init__``) always wins when set. Otherwise, consolidation is
+        only wired up when both ``agents.publication_gate`` and
+        ``agents.gate_consolidator_model`` are set: a
+        :func:`functools.partial` around :func:`consolidation.default_llm_call`
+        bound to the configured model/timeout. Returns ``None`` (feature
+        off) in every other case — including ``publication_gate`` off,
+        which makes this call irrelevant anyway since
+        :meth:`_run_publication_pass` already gates the whole pass on it.
+        """
+        if self._gate_llm_call is not None:
+            return self._gate_llm_call
+        agents_cfg = self.config.agents
+        if agents_cfg.publication_gate and agents_cfg.gate_consolidator_model is not None:
+            return functools.partial(
+                consolidation.default_llm_call,
+                model=agents_cfg.gate_consolidator_model,
+                timeout=agents_cfg.gate_consolidator_timeout,
+            )
+        return None
+
+    def _verify_stamp_and_group(
+        self, coral_dir: Path, shared_notes_dir: Path
+    ) -> tuple[list[Group], list[Group], dict[Path, Verdict]]:
+        """Verify + stamp every shared note's evidence against the attempt
+        store, then group/rank the result. Steps 2-3 of
+        :meth:`_do_publication_pass`'s pass order, factored out so the
+        consolidation step (which changes shared state) can re-run them
+        afterward. Returns ``(groups, ranked_groups, verdicts)``.
+        """
+        note_paths = _iter_user_note_files(shared_notes_dir)
+        notes: list[tuple[Path, dict[str, Any]]] = []
+        verdicts: dict[Path, Verdict] = {}
+        for note_path in note_paths:
+            meta, _ = _parse_frontmatter(note_path.read_text())
+            notes.append((note_path, meta))
+            verdicts[note_path] = verify_note(note_path, coral_dir)
+        stamp_verdicts(shared_notes_dir, verdicts)
+
+        groups = group_notes(notes, verdicts, coral_dir=coral_dir)
+        ranked_groups = rank_groups(groups, verdicts)
+        return groups, ranked_groups, verdicts
+
     def _do_publication_pass(self) -> None:
         """Publication-gate pass body (single island): harvest every live
         agent's note drafts into shared state, verify + stamp their
-        evidence, group/rank once, then regenerate every live agent's
-        served notes/skills view. Skills have no verify/group/rank step, so
-        :func:`generate_skills_view` harvests and mirrors them in one call
-        (see its docstring) — no separate ``harvest_skills`` call here.
+        evidence, group them, optionally CONSOLIDATE via the LLM gate
+        (verified before anything is served), rank, then regenerate every
+        live agent's served notes/skills view. Skills have no verify/
+        group/rank step, so :func:`generate_skills_view` harvests and
+        mirrors them in one call (see its docstring) — no separate
+        ``harvest_skills`` call here.
         """
         if self.paths is None:
             raise RuntimeError("run paths are not initialized; start_all() has not run")
@@ -1920,20 +1981,37 @@ class AgentManager:
             harvest_drafts(view_notes_dir, shared_notes_dir, manifest)
             save_manifest(public_root, agent_id, manifest, kind="notes")
 
-        # 2. Verify + stamp every shared note's evidence against the attempt
-        #    store, now that this pass's drafts are folded in.
-        note_paths = _iter_user_note_files(shared_notes_dir)
-        notes: list[tuple[Path, dict[str, Any]]] = []
-        verdicts: dict[Path, Verdict] = {}
-        for note_path in note_paths:
-            meta, _ = _parse_frontmatter(note_path.read_text())
-            notes.append((note_path, meta))
-            verdicts[note_path] = verify_note(note_path, coral_dir)
-        stamp_verdicts(shared_notes_dir, verdicts)
+        # 2-3. Verify + stamp every shared note's evidence against the
+        #    attempt store, then group + rank, now that this pass's drafts
+        #    are folded in.
+        groups, ranked_groups, verdicts = self._verify_stamp_and_group(coral_dir, shared_notes_dir)
 
-        # 3. Group + rank once over the now-harvested, now-stamped notes.
-        groups = group_notes(notes, verdicts, coral_dir=coral_dir)
-        ranked_groups = rank_groups(groups, verdicts)
+        # 3.5. CONSOLIDATE (optional, LLM, verified): only when a gate LLM
+        #    callable is configured (see _effective_gate_llm_call). Each
+        #    eligible group gets at most one LLM call, verified against the
+        #    attempt store exactly like any agent-authored note before it's
+        #    ever served -- see consolidation.run_consolidation_pass's
+        #    docstring. A successful consolidation archives its member notes
+        #    out of shared_notes_dir and adds a new consolidated note, so
+        #    groups/ranked_groups/verdicts computed above are now stale --
+        #    re-run step 2-3 to pick up the new note (which needs its own
+        #    coral_* stamp from verify_note) and the shrunk member set
+        #    (archived originals must drop out of ranked_groups/the index).
+        #    A no-op (nothing newly consolidated) leaves shared state
+        #    untouched, so re-running would be redundant -- skipped.
+        llm_call = self._effective_gate_llm_call()
+        if llm_call is not None:
+            consolidated_any = consolidation.run_consolidation_pass(
+                shared_notes_dir,
+                coral_dir,
+                groups,
+                llm_call=llm_call,
+                public_root=public_root,
+            )
+            if consolidated_any:
+                groups, ranked_groups, verdicts = self._verify_stamp_and_group(
+                    coral_dir, shared_notes_dir
+                )
 
         # 4. Regenerate every live agent's served view from shared state.
         for agent_id, worktree_path, shared_dir_name in live_agents:
