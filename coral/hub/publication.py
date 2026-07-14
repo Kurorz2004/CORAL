@@ -22,6 +22,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -197,26 +198,17 @@ def verify_note(
 class Group:
     """A cluster of notes that mechanically make the same claim.
 
-    ``representative`` is the best member to serve in the index; ``see_also``
-    are the rest, most-relevant first (same ordering rule as representative
-    selection). ``recency`` is the representative's sort datetime
-    (frontmatter date, mtime fallback — see ``coral.hub.notes._sort_key``),
-    cached here so :func:`rank_groups` and :func:`render_index` don't need to
-    re-stat/re-parse the note file.
+    ``representative`` is the best member to serve in the index;
+    ``see_also`` are the rest, most-relevant first (same ordering rule as
+    representative selection). ``recency`` is the representative's sort
+    datetime (frontmatter date, mtime fallback — see
+    ``coral.hub.notes._sort_key``), cached so :func:`rank_groups` and
+    :func:`render_index` don't need to re-stat/re-parse the file.
     """
 
     representative: Path
     see_also: list[Path]
     recency: datetime
-
-
-def _verified_rank(verified: bool | Literal["unverifiable"]) -> int:
-    """Order verdicts for representative selection: True > "unverifiable" > False."""
-    if verified is True:
-        return 0
-    if verified == "unverifiable":
-        return 1
-    return 2
 
 
 def _tag_set(meta: dict[str, Any]) -> set[str]:
@@ -307,8 +299,9 @@ def group_notes(
         return _sort_key({"date": str(metas[i].get("created", "") or ""), "_mtime": mtime})
 
     def sort_key(i: int) -> tuple[int, float, str]:
-        verdict = verdict_map.get(paths[i])
-        rank = _verified_rank(verdict.verified if verdict else "unverifiable")
+        # Representative-selection order: True > "unverifiable" > False.
+        verified = verdict_map[paths[i]].verified if paths[i] in verdict_map else "unverifiable"
+        rank = 0 if verified is True else 1 if verified == "unverifiable" else 2
         return (rank, -recency(i).timestamp(), str(paths[i]))
 
     components: dict[int, list[int]] = {}
@@ -590,64 +583,81 @@ def strip_see_also_stub(content: str) -> str:
     return _SEE_ALSO_RE.sub("\n", content)
 
 
-def harvest_drafts(
-    view_dir: str | Path, shared_notes_dir: str | Path, manifest: dict[str, str]
+def _harvest_from_view(
+    view_dir: str | Path,
+    shared_dir: str | Path,
+    manifest: dict[str, str],
+    *,
+    glob: str,
+    exclude: Callable[[Path], bool] = lambda _p: False,
+    transform: Callable[[bytes], bytes] | None = None,
 ) -> list[str]:
-    """Copy agent-authored/modified notes from the view into shared state.
+    """Copy agent-authored/modified files from a view into shared state.
 
-    Walks ``view_dir`` recursively for ``*.md`` files. A file is an *agent
-    draft* when its current sha256 is absent from, or differs from,
-    ``manifest`` (view-relative POSIX path -> sha256 the framework last
-    wrote there) — i.e. it's new, or the agent edited it since the
-    framework last wrote it. A file whose current hash matches its manifest
-    entry is framework-owned and untouched this pass — skipped entirely.
+    Core walker shared by :func:`harvest_drafts` and :func:`harvest_skills`.
+    Walks ``view_dir`` recursively for files matching ``glob``, skipping
+    any ``exclude`` flags. A file is an *agent draft* — copied into
+    ``shared_dir`` — when its current sha256 is absent from or differs
+    from ``manifest`` (view-relative POSIX path -> sha256 the framework
+    last wrote there); a hash match means framework-owned and unmodified
+    this pass, skipped entirely. ``transform``, if given, runs on a
+    draft's raw bytes before the write (:func:`harvest_drafts` uses it to
+    strip the see-also stub). A transformed draft already byte-identical
+    to what's in ``shared_dir`` is a no-op — this is what makes harvesting
+    a view that started as a plain copy of shared state a no-op too.
 
-    ``index.md`` is excluded unconditionally, anywhere it's found: it's a
-    generated file, and any agent edits to it are discarded (the next
-    regenerate pass overwrites it from :func:`render_index`).
-
-    Before copying a draft, the framework-appended see-also stub is
-    stripped (see :func:`strip_see_also_stub`) — shared notes never carry
-    it, even for a harvested copy of a group representative. If the
-    resulting content is already byte-identical to what's in
-    ``shared_notes_dir`` at that path, the write is skipped (this is what
-    makes harvesting a view that started as a plain copy of shared state —
-    the post-symlink-migration case — a no-op).
-
-    Returns the view-relative POSIX paths that were actually written into
-    ``shared_notes_dir`` this call.
+    Returns the view-relative POSIX paths actually written.
     """
     view_dir = Path(view_dir)
-    shared_notes_dir = Path(shared_notes_dir)
+    shared_dir = Path(shared_dir)
     harvested: list[str] = []
     if not view_dir.is_dir():
         return harvested
 
-    for path in sorted(view_dir.rglob("*.md")):
-        if not path.is_file() or path.name == "index.md":
-            continue
+    for path in sorted(p for p in view_dir.rglob(glob) if p.is_file() and not exclude(p)):
         rel = path.relative_to(view_dir).as_posix()
         current_hash = _sha256_file(path)
         if current_hash is None or manifest.get(rel) == current_hash:
             continue  # framework-owned and unmodified, or unreadable
 
         try:
-            text = path.read_text()
+            data = path.read_bytes()
         except OSError:
             continue
-        stripped = strip_see_also_stub(text)
-        dest_bytes = stripped.encode("utf-8")
-        dest = shared_notes_dir / rel
-        if dest.exists() and _sha256_file(dest) == _sha256_bytes(dest_bytes):
+        if transform is not None:
+            data = transform(data)
+        dest = shared_dir / rel
+        if dest.exists() and _sha256_file(dest) == _sha256_bytes(data):
             continue  # already identical in shared -> no-op
 
-        _atomic_write_bytes(dest, dest_bytes)
+        _atomic_write_bytes(dest, data)
         harvested.append(rel)
 
     return harvested
 
 
-_VERDICT_FRONTMATTER_FIELDS = ("coral_verified", "coral_confidence", "coral_reason")
+def harvest_drafts(
+    view_dir: str | Path, shared_notes_dir: str | Path, manifest: dict[str, str]
+) -> list[str]:
+    """Copy agent-authored/modified notes from the view into shared state.
+
+    :func:`_harvest_from_view` wrapper: ``*.md`` only, ``index.md`` always
+    excluded (it's generated — see :func:`render_index`), and the
+    framework-appended see-also stub stripped from a draft's content
+    before it's compared/written (see :func:`strip_see_also_stub`).
+    """
+
+    def _strip(data: bytes) -> bytes:
+        return strip_see_also_stub(data.decode("utf-8")).encode("utf-8")
+
+    return _harvest_from_view(
+        view_dir,
+        shared_notes_dir,
+        manifest,
+        glob="*.md",
+        exclude=lambda p: p.name == "index.md",
+        transform=_strip,
+    )
 
 
 def _coral_verified_value(verified: bool | Literal["unverifiable"]) -> bool | None:
@@ -730,6 +740,90 @@ def stamp_verdicts(
     return changed
 
 
+def _mirror_into_view(
+    view_dir: str | Path,
+    files: dict[str, bytes],
+    public_root: str | Path,
+    agent_id: str,
+    *,
+    kind: str,
+    unconditional: dict[str, bytes] | None = None,
+) -> None:
+    """Write ``files`` into ``view_dir`` and save the updated manifest.
+
+    Core shared by :func:`generate_notes_view` and
+    :func:`generate_skills_view`: both assemble ``files`` (view-relative
+    POSIX path -> content bytes, mirroring shared state) and hand the
+    write/guard/prune/manifest mechanics off to this function.
+
+    Every write goes through :func:`_write_if_changed` — tmp file +
+    ``os.replace`` in ``view_dir`` itself, never a directory swap (Docker
+    bind mounts don't see those) — skipped when the sha256 already
+    matches, so an unchanged pass touches no mtimes.
+
+    Three-way clobber-window guard, ``files`` only (``unconditional``
+    bypasses it — see below): a view copy is overwritten only when it's
+    absent, or its *current* on-disk sha256 equals either (a) the
+    manifest's previous-pass hash (framework-owned, unedited since) or (b)
+    the target hash about to be written (already in sync, e.g. this pass's
+    harvest just folded that edit into shared state). Otherwise the file
+    diverged from both — an agent edit landed in the window between
+    harvest and this call — and it's left untouched, its *previous*
+    manifest entry carried forward (or omitted, if none) rather than
+    overwritten with the hash of content we didn't actually write. That
+    carried-forward/absent entry is what makes the edit look like a draft
+    again next pass, so :func:`harvest_drafts`/:func:`harvest_skills` picks
+    it up instead of it being silently lost.
+
+    ``unconditional`` entries (the notes view's generated ``index.md``)
+    skip the guard — always written, always recorded — since their content
+    is wholly framework-owned and a view-side edit to them is meant to be
+    discarded, not treated as a draft.
+
+    A previous-manifest entry no longer in this pass's combined set
+    (``files`` + ``unconditional``) is deleted from the view, but only if
+    its on-disk sha256 still equals the manifest's recorded hash (unedited
+    since); an edited stale file is left alone as an ordinary draft, picked
+    up by the next pass's harvest.
+
+    Saves the agent's ``kind`` manifest (see :func:`load_manifest` /
+    :func:`save_manifest`) to exactly what was written/kept this pass.
+    """
+    view_dir = Path(view_dir)
+    manifest = load_manifest(public_root, agent_id, kind=kind)
+
+    new_manifest: dict[str, str] = {}
+    for rel, content_bytes in files.items():
+        dest = view_dir / rel
+        prev_hash = manifest.get(rel)
+        target_hash = _sha256_bytes(content_bytes)
+        current_hash = _sha256_file(dest) if dest.exists() else None
+        if current_hash is None or current_hash in (prev_hash, target_hash):
+            _write_if_changed(dest, content_bytes)
+            new_manifest[rel] = target_hash
+        elif prev_hash is not None:
+            new_manifest[rel] = prev_hash
+        # else: leave rel out of new_manifest entirely -- an edited/foreign
+        # file with no prior tracked hash stays a draft candidate every pass
+        # until harvest picks it up.
+
+    for rel, content_bytes in (unconditional or {}).items():
+        _write_if_changed(view_dir / rel, content_bytes)
+        new_manifest[rel] = _sha256_bytes(content_bytes)
+
+    for rel, old_hash in manifest.items():
+        if rel in new_manifest:
+            continue
+        stale = view_dir / rel
+        if stale.is_file() and _sha256_file(stale) == old_hash:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    save_manifest(public_root, agent_id, new_manifest, kind=kind)
+
+
 def generate_notes_view(
     view_dir: str | Path,
     shared_notes_dir: str | Path,
@@ -740,61 +834,23 @@ def generate_notes_view(
 ) -> None:
     """Regenerate one agent's served notes view from shared state.
 
-    Call this only after harvest_drafts() -> stamp_verdicts() ->
-    group_notes()/rank_groups() have already run this pass against
-    ``shared_notes_dir`` (see the module-level pass-order note above) —
-    ``verdicts``/``ranked_groups`` are their output, and this function
-    treats ``shared_notes_dir`` as ground truth.
+    Call only after harvest_drafts() -> stamp_verdicts() ->
+    group_notes()/rank_groups() this pass (see the module-level pass-order
+    note above); ``verdicts``/``ranked_groups`` are their output, and
+    ``shared_notes_dir`` is treated as ground truth.
 
-    Writes, for every ``*.md`` file under ``shared_notes_dir``: a verbatim
-    copy at the same relative path under ``view_dir`` — except a group
-    representative (``group.representative`` for each group in
-    ``ranked_groups``), which additionally gets the see-also stub appended
-    (see :func:`strip_see_also_stub`), linking its group's other members by
-    path relative to ``view_dir``. Also writes ``view_dir/index.md`` via
-    :func:`render_index`, in ``ranked_groups`` order (call
-    :func:`rank_groups` first).
-
-    Every write goes through :func:`_write_if_changed` — tmp file +
-    ``os.replace`` in ``view_dir`` itself (never a directory swap — Docker
-    bind mounts don't see those), and skipped entirely when the sha256
-    already matches what's on disk, so an unchanged pass touches no mtimes.
-
-    Clobber-window guard: a view copy is only overwritten when it's absent,
-    or its *current* on-disk sha256 equals either (a) the manifest's
-    recorded hash from the *previous* pass (framework-owned, unedited since
-    then) or (b) the sha256 of the content about to be written (already in
-    sync — e.g. this same pass's ``harvest_drafts()`` just folded that exact
-    edit into ``shared_notes_dir``, so writing it back is a safe no-op).
-    Otherwise the view file diverged from both what we last wrote *and* what
-    we're about to write — an agent edit landed in the window between
-    harvest and this call — and it's left untouched, with its *previous*
-    manifest entry carried forward unchanged (or omitted, if it never had
-    one) instead of being overwritten with the hash of content we didn't
-    actually write. That's what makes the edit visible as a draft again
-    (mismatched against the carried-forward/absent manifest entry) and
-    harvested by the *next* pass's :func:`harvest_drafts`, rather than
-    silently destroyed and its loss masked by a manifest that claims the
-    framework wrote what's now on disk.
-
-    Files present in the agent's *notes* manifest (framework-generated last
-    pass) that are no longer part of this pass's generated set are deleted
-    from the view — but only when their current on-disk sha256 still equals
-    the manifest's recorded hash (the agent hasn't edited them since). An
-    agent-edited stale file is left alone; it becomes an ordinary agent
-    draft and is picked up by the next pass's :func:`harvest_drafts` instead
-    of being silently deleted.
-
-    Updates the agent's notes manifest to exactly the set of files
-    written/kept this pass (keyed by view-relative POSIX path) and saves it
-    atomically (see :func:`load_manifest`/:func:`save_manifest`).
+    Assembles a verbatim-copy content map of every ``*.md`` under
+    ``shared_notes_dir`` — except a group representative, which gets the
+    see-also stub appended (see :func:`strip_see_also_stub`), linking its
+    group's other members by path relative to ``view_dir`` — and passes
+    the generated ``index.md`` (:func:`render_index`, in ``ranked_groups``
+    order — call :func:`rank_groups` first) through as
+    :func:`_mirror_into_view`'s ``unconditional`` entry. See that
+    function's docstring for the write/guard/prune/manifest contract.
     """
     view_dir = Path(view_dir)
     shared_notes_dir = Path(shared_notes_dir)
-    public_root = Path(public_root)
     view_dir.mkdir(parents=True, exist_ok=True)
-
-    manifest = load_manifest(public_root, agent_id, kind="notes")
 
     # See-also links, keyed by the representative's path relative to
     # shared_notes_dir. Values relative to shared_notes_dir equal the
@@ -819,7 +875,7 @@ def generate_notes_view(
         if links:
             rep_links[rep_rel] = links
 
-    new_manifest: dict[str, str] = {}
+    files: dict[str, bytes] = {}
     if shared_notes_dir.is_dir():
         for src in sorted(shared_notes_dir.rglob("*.md")):
             if not src.is_file():
@@ -832,41 +888,17 @@ def generate_notes_view(
             links = rep_links.get(rel)
             if links:
                 content = _append_see_also_stub(content, links)
-            content_bytes = content.encode("utf-8")
-
-            dest = view_dir / rel
-            prev_hash = manifest.get(rel)
-            target_hash = _sha256_bytes(content_bytes)
-            current_hash = _sha256_file(dest) if dest.exists() else None
-            if current_hash is None or current_hash in (prev_hash, target_hash):
-                _write_if_changed(dest, content_bytes)
-                new_manifest[rel] = target_hash
-            elif prev_hash is not None:
-                new_manifest[rel] = prev_hash
-            # else: leave rel out of new_manifest entirely -- an edited/
-            # foreign file with no prior tracked hash stays a draft
-            # candidate every pass until harvest_drafts() picks it up.
+            files[rel] = content.encode("utf-8")
 
     # base_dir=shared_notes_dir (not view_dir): the view mirrors
     # shared_notes_dir's relative structure file-for-file, so the two
     # produce identical relative-link strings, and this avoids re-keying the
     # (shared-rooted) verdicts dict and ranked_groups paths.
-    index_text = render_index(ranked_groups, verdicts, base_dir=shared_notes_dir)
-    index_bytes = index_text.encode("utf-8")
-    _write_if_changed(view_dir / "index.md", index_bytes)
-    new_manifest["index.md"] = _sha256_bytes(index_bytes)
+    index_bytes = render_index(ranked_groups, verdicts, base_dir=shared_notes_dir).encode("utf-8")
 
-    for rel, old_hash in manifest.items():
-        if rel in new_manifest:
-            continue
-        stale = view_dir / rel
-        if stale.is_file() and _sha256_file(stale) == old_hash:
-            try:
-                stale.unlink()
-            except OSError:
-                pass
-
-    save_manifest(public_root, agent_id, new_manifest, kind="notes")
+    _mirror_into_view(
+        view_dir, files, public_root, agent_id, kind="notes", unconditional={"index.md": index_bytes}
+    )
 
 
 def harvest_skills(
@@ -874,41 +906,11 @@ def harvest_skills(
 ) -> list[str]:
     """Copy agent-written/changed skill files from the view into shared skills.
 
-    Skills are directories containing files (SKILL.md plus arbitrary
-    supporting files), so unlike :func:`harvest_drafts` this walks every
-    file recursively — not just ``*.md`` — and there is no ``index.md``
-    exclusion or see-also stripping (neither concept applies to skills).
-    Otherwise identical mechanics: a file whose current sha256 is absent
-    from or differs from ``manifest`` is an agent draft, copied atomically;
-    a draft that's already byte-identical in shared state is a no-op.
-
-    Returns the view-relative POSIX paths actually written into
-    ``shared_skills_dir`` this call.
+    :func:`_harvest_from_view` wrapper: every file, recursively, no
+    exclusion or transform — neither ``index.md`` nor the see-also stub
+    concept applies to skills.
     """
-    view_skills_dir = Path(view_skills_dir)
-    shared_skills_dir = Path(shared_skills_dir)
-    harvested: list[str] = []
-    if not view_skills_dir.is_dir():
-        return harvested
-
-    for path in sorted(p for p in view_skills_dir.rglob("*") if p.is_file()):
-        rel = path.relative_to(view_skills_dir).as_posix()
-        current_hash = _sha256_file(path)
-        if current_hash is None or manifest.get(rel) == current_hash:
-            continue
-
-        try:
-            data = path.read_bytes()
-        except OSError:
-            continue
-        dest = shared_skills_dir / rel
-        if dest.exists() and _sha256_file(dest) == _sha256_bytes(data):
-            continue
-
-        _atomic_write_bytes(dest, data)
-        harvested.append(rel)
-
-    return harvested
+    return _harvest_from_view(view_skills_dir, shared_skills_dir, manifest, glob="*")
 
 
 def generate_skills_view(
@@ -920,58 +922,28 @@ def generate_skills_view(
     """Harvest + mirror one agent's served skills view against shared skills.
 
     No verify/group/rank/index for skills, so — unlike notes — harvest and
-    regenerate are one call: first harvests agent-written/changed files from
-    ``view_skills_dir`` into ``shared_skills_dir`` (see
-    :func:`harvest_skills`, using the ``"skills"`` manifest), then mirrors
-    ``shared_skills_dir`` back into ``view_skills_dir`` verbatim (every file,
-    any type, recursively) via the same atomic writer, the same
-    clobber-window guard, and the same prune rule as
-    :func:`generate_notes_view` (a stale/diverged view file is left
-    untouched — never overwritten or deleted — unless it's still unedited
-    since the framework wrote it; see that function's docstring for the
-    exact three-way rule).
+    regenerate are one call: :func:`harvest_skills` first (the ``"skills"``
+    manifest), then :func:`_mirror_into_view` mirrors ``shared_skills_dir``
+    back into ``view_skills_dir`` verbatim (every file, no ``unconditional``
+    entry).
 
-    Updates and saves the agent's skills manifest. Returns the view-relative
-    POSIX paths harvested from the view into shared state this call.
+    Returns the view-relative POSIX paths harvested into shared state.
     """
     view_skills_dir = Path(view_skills_dir)
     shared_skills_dir = Path(shared_skills_dir)
-    public_root = Path(public_root)
     view_skills_dir.mkdir(parents=True, exist_ok=True)
     shared_skills_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = load_manifest(public_root, agent_id, kind="skills")
     harvested = harvest_skills(view_skills_dir, shared_skills_dir, manifest)
 
-    new_manifest: dict[str, str] = {}
+    files: dict[str, bytes] = {}
     for src in sorted(p for p in shared_skills_dir.rglob("*") if p.is_file()):
         rel = src.relative_to(shared_skills_dir).as_posix()
         try:
-            data = src.read_bytes()
+            files[rel] = src.read_bytes()
         except OSError:
             continue
 
-        dest = view_skills_dir / rel
-        prev_hash = manifest.get(rel)
-        target_hash = _sha256_bytes(data)
-        current_hash = _sha256_file(dest) if dest.exists() else None
-        if current_hash is None or current_hash in (prev_hash, target_hash):
-            _write_if_changed(dest, data)
-            new_manifest[rel] = target_hash
-        elif prev_hash is not None:
-            new_manifest[rel] = prev_hash
-        # else: leave rel out of new_manifest -- edited/foreign file with no
-        # prior tracked hash stays a draft candidate until harvested.
-
-    for rel, old_hash in manifest.items():
-        if rel in new_manifest:
-            continue
-        stale = view_skills_dir / rel
-        if stale.is_file() and _sha256_file(stale) == old_hash:
-            try:
-                stale.unlink()
-            except OSError:
-                pass
-
-    save_manifest(public_root, agent_id, new_manifest, kind="skills")
+    _mirror_into_view(view_skills_dir, files, public_root, agent_id, kind="skills")
     return harvested
